@@ -3,12 +3,19 @@ import type {
   SequenceGeometryJson,
 } from "./sequenceGeometry";
 
+/** Protocol-only alias/TR/TE/FA per sequence id; storage sequences are never changed. */
+export type SavedProtocolSequenceEdits = Record<
+  string,
+  { alias?: string; tr: string; te: string; fa: number[] }
+>;
+
 export type SavedProtocol = {
   id: string;
   label: string;
   sequenceIds: string[];
   /** Per-sequence geometry snapshots at last save (one entry per protocol sequence id). */
   sequenceGeometry?: Record<string, SequenceGeometryJson | LegacySequenceGeometryJson>;
+  sequenceEdits?: SavedProtocolSequenceEdits;
 };
 
 const STORAGE_PREFIX = "camrie-saved-protocols";

@@ -15,6 +15,7 @@ export type CamrieRerunSequence = {
   slicePadding?: number;
   tr?: number | null;
   te?: number | null;
+  fa?: number[];
 };
 
 export type CamrieRerunSettings = {

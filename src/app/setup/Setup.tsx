@@ -90,6 +90,7 @@ import SaveIcon from "@mui/icons-material/Save";
 import CloseIcon from "@mui/icons-material/Close";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import { store } from "../../features/store";
 import { submitJobs } from "cloudmr-ux/core/features/setup/setupActionCreation";
 import { downloadStringAsFile } from "cloudmr-ux/core/common/utilities/DownloadFromText";
@@ -104,6 +105,7 @@ import {
   normalizeSavedProtocolUserKey,
   persistSavedProtocolsForUser,
   type SavedProtocol,
+  type SavedProtocolSequenceEdits,
 } from "../../common/utilities/savedProtocolsStorage";
 import { SetupPreview } from "./SetupPreviewer";
 import { CLOUDMR_SERVER } from "../../env";
@@ -164,10 +166,11 @@ type SetupSequence = {
   alias: string;
   tr: string;
   te: string;
-  /** Original Data API TR/TE; used to set payload `edited` (alias changes do not count). */
+  /** Original Data API TR/TE/FA; used to set payload `edited` (alias changes do not count). */
   sourceTr: string;
   sourceTe: string;
   fa: number[];
+  sourceFa: number[];
   type: "pulseq" | "mtrk";
   uploadedFileId?: number;
 };
@@ -231,6 +234,7 @@ function uploadedFileToSequence(
     ...params,
     sourceTr: params.tr,
     sourceTe: params.te,
+    sourceFa: params.fa,
     type: isMtrk ? "mtrk" : "pulseq",
     uploadedFileId: file.id,
   };
@@ -920,21 +924,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const [customSequences, setCustomSequences] = useState<SetupSequence[]>([]);
 
+  // Storage sequences are never overridden; edits live on protocol entries only.
   const allSequences = useMemo(() => {
-    const overridden = new Map<number, SetupSequence>();
-    for (const c of customSequences) {
-      if (c.uploadedFileId != null) {
-        overridden.set(c.uploadedFileId, c);
-      }
-    }
-    const fromStorage = storageSequences.map((s) =>
-      s.uploadedFileId != null && overridden.has(s.uploadedFileId)
-        ? overridden.get(s.uploadedFileId)!
-        : s,
-    );
-    const storageIds = new Set(fromStorage.map((s) => s.id));
+    const storageIds = new Set(storageSequences.map((s) => s.id));
     return [
-      ...fromStorage,
+      ...storageSequences,
       ...customSequences.filter((c) => !storageIds.has(c.id)),
     ];
   }, [storageSequences, customSequences]);
@@ -987,72 +981,100 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const [editSeqDraft, setEditSeqDraft] = useState<{
     alias: string;
-    trMs: number;
-    teMs: number;
-  }>({ alias: "", trMs: 0, teMs: 0 });
+    tr: string;
+    te: string;
+    fa: string;
+  }>({ alias: "", tr: "", te: "", fa: "" });
 
-
-  const parseMs = (v: string) => {
+  const msToDraft = (v: string) => {
+    if (!v || v === "-") return "";
     const n = Number(String(v).replace(/[^\d.]/g, ""));
-    return Number.isFinite(n) ? n : 0;
+    return Number.isFinite(n) ? String(n) : "";
   };
 
-  const formatMs = (n: number) => `${n}ms`;
+  const draftFromSequence = (seq: SetupSequence) => ({
+    alias: seq.alias ?? "",
+    tr: msToDraft(seq.tr),
+    te: msToDraft(seq.te),
+    fa: seq.fa.join(", "),
+  });
+
+  const sameFa = (a: number[], b: number[]) =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const isSequenceParamsEdited = (seq: SetupSequence) =>
+    seq.tr !== seq.sourceTr || seq.te !== seq.sourceTe || !sameFa(seq.fa, seq.sourceFa);
+
+  // Only protocol entries are editable; storage sequences stay as the database has them.
+  const canEditSelectedSequence = () =>
+    !!selectedSequence && selectedFromProtocolList && selectedProtocolSeqId === selectedSequence.id;
 
   const startInlineEdit = () => {
-    if (!selectedSequence) return;
-
-    setEditSeqDraft({
-      alias: selectedSequence.alias ?? "",
-      trMs: parseMs(selectedSequence.tr),
-      teMs: parseMs(selectedSequence.te),
-    });
-
+    if (!selectedSequence || !canEditSelectedSequence()) return;
+    setEditSeqDraft(draftFromSequence(selectedSequence));
     setIsEditingSeq(true);
   };
 
   const cancelInlineEdit = () => {
-    if (selectedSequence) {
-      setEditSeqDraft({
-        alias: selectedSequence.alias ?? "",
-        trMs: parseMs(selectedSequence.tr),
-        teMs: parseMs(selectedSequence.te),
-      });
-    }
+    if (selectedSequence) setEditSeqDraft(draftFromSequence(selectedSequence));
     setIsEditingSeq(false);
   };
 
-  const saveInlineEdit = () => {
-    if (!selectedSequence) return;
-
-    const updated: SetupSequence =
-      selectedSequence.type === "mtrk"
-        ? {
-            ...selectedSequence,
-            alias: editSeqDraft.alias.trim(),
-            tr: formatMs(editSeqDraft.trMs),
-            te: formatMs(editSeqDraft.teMs),
-          }
-        : {
-            ...selectedSequence,
-            alias: editSeqDraft.alias.trim(),
-          };
-
+  const applyProtocolSequenceUpdate = (updated: SetupSequence) => {
     setSelectedSequence(updated);
-
-    setCustomSequences((prev) => {
-      const withoutSameUpload =
-        updated.uploadedFileId != null
-          ? prev.filter((s) => s.uploadedFileId !== updated.uploadedFileId)
-          : prev.filter((s) => s.id !== updated.id);
-      return [...withoutSameUpload, updated];
-    });
-
     setProtocolSequences((prev) =>
       prev.map((s) => (s.id === updated.id ? updated : s)),
     );
+    // Duplicates only exist in customSequences, so keep that copy in sync.
+    setCustomSequences((prev) =>
+      prev.map((s) => (s.id === updated.id ? updated : s)),
+    );
+  };
 
+  const saveInlineEdit = () => {
+    if (!selectedSequence || !canEditSelectedSequence()) return;
+
+    const parseDraftMs = (label: string, v: string): string | null => {
+      const t = v.trim();
+      if (!t) return "-";
+      const n = Number(t);
+      if (!Number.isFinite(n) || n < 0) {
+        warn(`${label} must be a number of milliseconds (0 or more).`);
+        return null;
+      }
+      return `${n}ms`;
+    };
+
+    const tr = parseDraftMs("TR", editSeqDraft.tr);
+    if (tr == null) return;
+    const te = parseDraftMs("TE", editSeqDraft.te);
+    if (te == null) return;
+
+    const faParts = editSeqDraft.fa.split(",").map((p) => p.trim()).filter(Boolean);
+    const fa = faParts.map(Number);
+    if (fa.some((n) => !Number.isFinite(n))) {
+      warn("FA must be one or more numbers separated by commas (e.g. 90, 180).");
+      return;
+    }
+
+    applyProtocolSequenceUpdate({
+      ...selectedSequence,
+      alias: editSeqDraft.alias.trim() || selectedSequence.alias,
+      tr,
+      te,
+      fa,
+    });
     setIsEditingSeq(false);
+  };
+
+  const resetSequenceParams = () => {
+    if (!selectedSequence || !canEditSelectedSequence()) return;
+    applyProtocolSequenceUpdate({
+      ...selectedSequence,
+      tr: selectedSequence.sourceTr,
+      te: selectedSequence.sourceTe,
+      fa: selectedSequence.sourceFa,
+    });
   };
 
   // -- end inline edit --
@@ -1113,7 +1135,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     if (saved) {
       const loaded = saved.sequenceIds
         .map((id) => getSequenceById(id))
-        .filter((s): s is SetupSequence => Boolean(s));
+        .filter((s): s is SetupSequence => Boolean(s))
+        .map((s) => {
+          const e = saved.sequenceEdits?.[s.id];
+          return e ? { ...s, alias: e.alias ?? s.alias, tr: e.tr, te: e.te, fa: e.fa } : s;
+        });
 
       setProtocolSequences(loaded);
 
@@ -1185,6 +1211,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   //  Adding sequences to the protocol
   const [protocolSequences, setProtocolSequences] = useState<SetupSequence[]>([]);
+
+  const captureSequenceEdits = (): SavedProtocolSequenceEdits =>
+    Object.fromEntries(
+      protocolSequences.map((s) => [s.id, { alias: s.alias, tr: s.tr, te: s.te, fa: s.fa }]),
+    );
 
   const handleAddSequence = () => {
     if (!selectedSequence || isEditingSeq) return;
@@ -1279,9 +1310,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       const sequenceGeometry = Object.fromEntries(
         ids.map((id) => [id, captureSequenceGeometryForId(id)]),
       );
+      const sequenceEdits = captureSequenceEdits();
       setSavedProtocols((prev) =>
         prev.map((p) =>
-          p.id === protocol ? { ...p, sequenceIds: ids, sequenceGeometry } : p
+          p.id === protocol ? { ...p, sequenceIds: ids, sequenceGeometry, sequenceEdits } : p
         )
       );
       setSuccessToastOpen(true);
@@ -1359,11 +1391,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     setIsEditingSeq(false);
 
-    setEditSeqDraft({
-      alias: seq.alias ?? "",
-      trMs: parseMs(seq.tr),
-      teMs: parseMs(seq.te),
-    });
+    setEditSeqDraft(draftFromSequence(seq));
   };
 
   const pendingRerun = useAppSelector((state) => state.setup.pendingRerun);
@@ -1383,7 +1411,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         const base = uploadedFileToSequence(match, sequenceOptionsById[match.id]);
         const tr = seq.tr != null ? `${seq.tr}ms` : base.tr;
         const te = seq.te != null ? `${seq.te}ms` : base.te;
-        return { ...base, alias: seq.alias || base.alias, tr, te };
+        const fa = seq.fa ?? base.fa;
+        return { ...base, alias: seq.alias || base.alias, tr, te, fa };
       }
       const tr = seq.tr != null ? `${seq.tr}ms` : "-";
       const te = seq.te != null ? `${seq.te}ms` : "-";
@@ -1395,7 +1424,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         te,
         sourceTr: "-",
         sourceTe: "-",
-        fa: [],
+        fa: seq.fa ?? [],
+        sourceFa: [],
         type: seq.fileName.toLowerCase().endsWith(".mtrk") ? "mtrk" : "pulseq",
       };
     });
@@ -1577,20 +1607,25 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
           const opts =
             s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined;
           const fromApi = sequenceParamsFromOptions(opts);
+          // Options may have loaded after the sequence was added; unedited entries follow the API.
+          const edited = isSequenceParamsEdited(s);
+          const sourceTr = s.sourceTr !== "-" ? s.sourceTr : fromApi.tr;
+          const sourceTe = s.sourceTe !== "-" ? s.sourceTe : fromApi.te;
+          const sourceFa = s.sourceFa.length ? s.sourceFa : fromApi.fa;
           return {
             id: s.id,
             fileName: s.fileName ?? s.id,
             alias: s.alias,
             uploadedFileId: s.uploadedFileId,
-            fa: s.fa.length ? s.fa : fromApi.fa,
-            tr: s.tr !== "-" ? s.tr : fromApi.tr,
-            te: s.te !== "-" ? s.te : fromApi.te,
-            sourceTr: s.sourceTr !== "-" ? s.sourceTr : fromApi.tr,
-            sourceTe: s.sourceTe !== "-" ? s.sourceTe : fromApi.te,
+            tr: edited ? s.tr : sourceTr,
+            te: edited ? s.te : sourceTe,
+            fa: edited ? s.fa : sourceFa,
+            sourceTr,
+            sourceTe,
+            sourceFa,
             type: pickSequenceOption(opts, "type"),
             version: pickSequenceOption(opts, "version"),
-            frequencyOversampling:
-              pickSequenceOption(opts, "frequency_oversampling") ?? null,
+            fileOptions: opts,
           };
         }),
         geometryBySequenceId: geometryById,
@@ -1668,6 +1703,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       label: name,
       sequenceIds: ids,
       sequenceGeometry,
+      sequenceEdits: captureSequenceEdits(),
     };
 
     setSavedProtocols((prev) => [...prev, newProtocol]);
@@ -2379,14 +2415,23 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         }
                       }}
                       action={
-                        selectedSequence && (
+                        selectedSequence && canEditSelectedSequence() && (
                           <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
                             {!isEditingSeq ? (
-                              <Tooltip title="Edit">
-                                <IconButton aria-label="edit" onClick={startInlineEdit}>
-                                  <EditIcon />
-                                </IconButton>
-                              </Tooltip>
+                              <>
+                                {isSequenceParamsEdited(selectedSequence) && (
+                                  <Tooltip title="Reset TR, TE and FA to original">
+                                    <IconButton aria-label="reset" onClick={resetSequenceParams}>
+                                      <RestartAltIcon />
+                                    </IconButton>
+                                  </Tooltip>
+                                )}
+                                <Tooltip title="Edit in this protocol">
+                                  <IconButton aria-label="edit" onClick={startInlineEdit}>
+                                    <EditIcon />
+                                  </IconButton>
+                                </Tooltip>
+                              </>
                             ) : (
                               <>
                                 <Tooltip title="Save">
@@ -2435,16 +2480,16 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <strong>TR:</strong>
                           </Typography>
 
-                          {isEditingSeq && selectedSequence.type === "mtrk" ? (
+                          {isEditingSeq ? (
                             <>
                               <TextField
                                 type="number"
                                 size="small"
-                                value={editSeqDraft.trMs}
+                                value={editSeqDraft.tr}
                                 onChange={(e) =>
-                                  setEditSeqDraft((d) => ({ ...d, trMs: Number(e.target.value) || 0 }))
+                                  setEditSeqDraft((d) => ({ ...d, tr: e.target.value }))
                                 }
-                                inputProps={{ min: 0, step: 1 }}
+                                inputProps={{ min: 0, step: "any" }}
                                 sx={{ width: 140, mt: 1, mb: 0.5 }}
                               />
                               <Typography color="text.secondary">ms</Typography>
@@ -2460,16 +2505,16 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <strong>TE:</strong>
                           </Typography>
 
-                          {isEditingSeq && selectedSequence.type === "mtrk" ? (
+                          {isEditingSeq ? (
                             <>
                               <TextField
                                 type="number"
                                 size="small"
-                                value={editSeqDraft.teMs}
+                                value={editSeqDraft.te}
                                 onChange={(e) =>
-                                  setEditSeqDraft((d) => ({ ...d, teMs: Number(e.target.value) || 0 }))
+                                  setEditSeqDraft((d) => ({ ...d, te: e.target.value }))
                                 }
-                                inputProps={{ min: 0, step: 1 }}
+                                inputProps={{ min: 0, step: "any" }}
                                 sx={{ width: 140, mt: 1, mb: 1 }}
                               />
                               <Typography color="text.secondary">ms</Typography>
@@ -2479,7 +2524,29 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           )}
                         </Box>
 
-                        <Typography><strong>FA:</strong>&nbsp;{Array.isArray(selectedSequence.fa) ? (selectedSequence.fa.join(' - ') || '-') : selectedSequence.fa}</Typography>
+                        {/* FA */}
+                        <Box sx={{ display: "flex", flexDirection: { xs: "column", sm: "row" }, alignItems: { xs: "stretch", sm: "center" }, gap: 1, width: "100%", minWidth: 0 }}>
+                          <Typography>
+                            <strong>FA:</strong>
+                          </Typography>
+
+                          {isEditingSeq ? (
+                            <>
+                              <TextField
+                                size="small"
+                                value={editSeqDraft.fa}
+                                placeholder="e.g. 90, 180"
+                                onChange={(e) =>
+                                  setEditSeqDraft((d) => ({ ...d, fa: e.target.value }))
+                                }
+                                sx={{ width: 140, mt: 1, mb: 1 }}
+                              />
+                              <Typography color="text.secondary">°</Typography>
+                            </>
+                          ) : (
+                            <Typography>{selectedSequence.fa.join(' - ') || '-'}</Typography>
+                          )}
+                        </Box>
                       </Box>
                     </CardContent>
                   </Card>

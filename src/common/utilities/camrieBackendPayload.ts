@@ -28,11 +28,12 @@ export type CamrieBackendFileReference = {
   };
 };
 
+/** Only values changed in Setup; originals are in `file.options.options`. Empty when `edited` is false. */
 export type CamrieSeqEdits = {
-  frequency_oversampling: number | null;
-  TR: number | null;
-  TE: number | null;
-  FA: number | number[] | null;
+  frequency_oversampling?: number | null;
+  TR?: number | null;
+  TE?: number | null;
+  FA?: number | number[] | null;
 };
 
 export type CamrieBackendSequenceEntry = {
@@ -42,7 +43,7 @@ export type CamrieBackendSequenceEntry = {
   /** Extra padding around the slice stack for simulation. */
   slice_padding: number;
   file: CamrieBackendFileReference;
-  /** True only when TR/TE were changed in Setup; alias edits do not count. */
+  /** True only when TR/TE/FA were changed in Setup; alias edits do not count. */
   edited: boolean;
   seq_edits: CamrieSeqEdits;
   /** Sequence `type` / `version` from the Data API file `options` (not shown on the Setup card). */
@@ -153,13 +154,15 @@ export type CamriePayloadSequenceInput = {
   tr?: string | number | null;
   te?: string | number | null;
   fa?: number | number[] | null;
-  /** Original TR/TE from the Data API; omitted source means `edited` stays false. */
+  /** Original TR/TE/FA from the Data API; omitted source means `edited` stays false. */
   sourceTr?: string | number | null;
   sourceTe?: string | number | null;
+  sourceFa?: number | number[] | null;
   /** Data API `options.type` / `options.version` (JSON only). */
   type?: unknown;
   version?: unknown;
-  frequencyOversampling?: unknown;
+  /** Original Data API `options` for the file; sent unchanged as `file.options.options`. */
+  fileOptions?: Record<string, unknown> | null;
 };
 
 export type S3LocationDescriptor = {
@@ -177,12 +180,22 @@ export function parseTimingMs(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function sequenceTimingsEdited(seq: CamriePayloadSequenceInput): boolean {
-  if (seq.sourceTr === undefined && seq.sourceTe === undefined) return false;
-  return (
-    parseTimingMs(seq.tr) !== parseTimingMs(seq.sourceTr) ||
-    parseTimingMs(seq.te) !== parseTimingMs(seq.sourceTe)
-  );
+function sequenceEditsDiff(seq: CamriePayloadSequenceInput): CamrieSeqEdits {
+  const edits: CamrieSeqEdits = {};
+  if (
+    seq.sourceTr === undefined &&
+    seq.sourceTe === undefined &&
+    seq.sourceFa === undefined
+  ) {
+    return edits;
+  }
+  const tr = parseTimingMs(seq.tr);
+  if (tr !== parseTimingMs(seq.sourceTr)) edits.TR = tr;
+  const te = parseTimingMs(seq.te);
+  if (te !== parseTimingMs(seq.sourceTe)) edits.TE = te;
+  const fa = parseFa(seq.fa);
+  if (JSON.stringify(fa) !== JSON.stringify(parseFa(seq.sourceFa))) edits.FA = fa;
+  return edits;
 }
 
 function parseFa(v: unknown): number | number[] | null {
@@ -304,6 +317,18 @@ function placeholderSequenceFileRef(fileName: string): CamrieBackendFileReferenc
   };
 }
 
+function withFileOptions(
+  ref: CamrieBackendFileReference,
+  fileOptions: Record<string, unknown> | null | undefined,
+): CamrieBackendFileReference {
+  const original =
+    fileOptions && typeof fileOptions === "object" ? { ...fileOptions } : {};
+  if (!("frequency_oversampling" in original)) {
+    original.frequency_oversampling = null;
+  }
+  return { ...ref, options: { ...ref.options, options: original } };
+}
+
 function resolveSequenceFileRef(
   fileName: string,
   uploadedFileId: number | undefined,
@@ -365,18 +390,17 @@ export function buildCamrieBackendPayload(
     }
     const fileName = seq.fileName ?? seq.id;
     const alias = seq.alias?.trim() || fileName.replace(/\.[^.]+$/, "").replace(/_/g, " ");
+    const seqEdits = sequenceEditsDiff(seq);
     sequenceEntries.push({
       alias,
       spin_factor: clampSpinFactor(geometry.ui.spin_factor ?? 1),
       slice_padding: DEFAULT_SLICE_PADDING,
-      file: resolveSequenceFileRef(fileName, seq.uploadedFileId, dataFiles, previewMode),
-      edited: sequenceTimingsEdited(seq),
-      seq_edits: {
-        frequency_oversampling: parseTimingMs(seq.frequencyOversampling),
-        TR: parseTimingMs(seq.tr),
-        TE: parseTimingMs(seq.te),
-        FA: parseFa(seq.fa),
-      },
+      file: withFileOptions(
+        resolveSequenceFileRef(fileName, seq.uploadedFileId, dataFiles, previewMode),
+        seq.fileOptions,
+      ),
+      edited: Object.keys(seqEdits).length > 0,
+      seq_edits: seqEdits,
       type: optionScalar(seq.type),
       version: optionScalar(seq.version),
       geometry,

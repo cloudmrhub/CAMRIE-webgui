@@ -65,6 +65,10 @@ function settingsFromOptions(
       const edits = seq?.seq_edits;
       const trRaw = edits?.TR ?? edits?.tr;
       const teRaw = edits?.TE ?? edits?.te;
+      const faRaw = edits?.FA ?? edits?.fa;
+      const fa = (Array.isArray(faRaw) ? faRaw : faRaw == null ? [] : [faRaw])
+        .map(Number)
+        .filter(Number.isFinite);
       return {
         fileName,
         alias: typeof seq?.alias === "string" && seq.alias.trim() ? seq.alias : fileName,
@@ -73,6 +77,7 @@ function settingsFromOptions(
         slicePadding: typeof seq?.slice_padding === "number" ? seq.slice_padding : undefined,
         tr: typeof trRaw === "number" && Number.isFinite(trRaw) ? trRaw : undefined,
         te: typeof teRaw === "number" && Number.isFinite(teRaw) ? teRaw : undefined,
+        fa: fa.length ? fa : undefined,
       };
     })
     .filter(Boolean);
