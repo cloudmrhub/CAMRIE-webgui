@@ -28,6 +28,13 @@ export type CamrieBackendFileReference = {
   };
 };
 
+export type CamrieSeqEdits = {
+  frequency_oversampling: number | null;
+  TR: number | null;
+  TE: number | null;
+  FA: number | number[] | null;
+};
+
 export type CamrieBackendSequenceEntry = {
   alias: string;
   /** Spin factor for this sequence (integer 1–10). */
@@ -35,6 +42,12 @@ export type CamrieBackendSequenceEntry = {
   /** Extra padding around the slice stack for simulation. */
   slice_padding: number;
   file: CamrieBackendFileReference;
+  /** True only when TR/TE were changed in Setup; alias edits do not count. */
+  edited: boolean;
+  seq_edits: CamrieSeqEdits;
+  /** Sequence `type` / `version` from the Data API file `options` (not shown on the Setup card). */
+  type: string | number | null;
+  version: string | number | null;
   geometry: SequenceGeometryJson;
 };
 
@@ -131,10 +144,60 @@ export const PREVIEW_MARIE_INPUTS: MarieBackendInputs = {
 
 export const PREVIEW_PIPELINE_ID = "b6078683-8d7f-3b5c-aeb1-cd9698ad571d";
 
+export type CamriePayloadSequenceInput = {
+  id: string;
+  fileName: string;
+  alias?: string;
+  uploadedFileId?: number;
+  /** Current TR/TE from Data API options or Setup edits (ms, or display strings like `12ms`). */
+  tr?: string | number | null;
+  te?: string | number | null;
+  fa?: number | number[] | null;
+  /** Original TR/TE from the Data API; omitted source means `edited` stays false. */
+  sourceTr?: string | number | null;
+  sourceTe?: string | number | null;
+  /** Data API `options.type` / `options.version` (JSON only). */
+  type?: unknown;
+  version?: unknown;
+  frequencyOversampling?: unknown;
+};
+
 export type S3LocationDescriptor = {
   bucket: string;
   key: string;
 };
+
+/** Parse Setup/API TR or TE into milliseconds; `-` / empty / missing → null. */
+export function parseTimingMs(v: unknown): number | null {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  const cleaned = String(v).trim();
+  if (!cleaned || cleaned === "-") return null;
+  const n = Number(cleaned.replace(/[^\d.]+/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+function sequenceTimingsEdited(seq: CamriePayloadSequenceInput): boolean {
+  if (seq.sourceTr === undefined && seq.sourceTe === undefined) return false;
+  return (
+    parseTimingMs(seq.tr) !== parseTimingMs(seq.sourceTr) ||
+    parseTimingMs(seq.te) !== parseTimingMs(seq.sourceTe)
+  );
+}
+
+function parseFa(v: unknown): number | number[] | null {
+  if (v == null || v === "") return null;
+  const nums = (Array.isArray(v) ? v : [v]).map(Number).filter(Number.isFinite);
+  if (nums.length === 0) return null;
+  return nums.length === 1 ? nums[0] : nums;
+}
+
+function optionScalar(v: unknown): string | number | null {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string") return v;
+  return null;
+}
 
 export type BuildCamrieBackendPayloadInput = {
   /** Top-level payload alias (e.g. protocol or job label). */
@@ -144,7 +207,7 @@ export type BuildCamrieBackendPayloadInput = {
   /** `task.pipeline` - pipeline UUID from CloudMR when known. */
   pipelineId?: string;
   output?: Partial<CamrieOutputSettings>;
-  sequences: { id: string; fileName: string; alias?: string; uploadedFileId?: number }[];
+  sequences: CamriePayloadSequenceInput[];
   geometryBySequenceId: Record<string, SequenceGeometryJson>;
   /** When true, use hardcoded example file refs for sequences/bodymodel/marie_inputs if uploads are missing. */
   previewMode?: boolean;
@@ -307,6 +370,15 @@ export function buildCamrieBackendPayload(
       spin_factor: clampSpinFactor(geometry.ui.spin_factor ?? 1),
       slice_padding: DEFAULT_SLICE_PADDING,
       file: resolveSequenceFileRef(fileName, seq.uploadedFileId, dataFiles, previewMode),
+      edited: sequenceTimingsEdited(seq),
+      seq_edits: {
+        frequency_oversampling: parseTimingMs(seq.frequencyOversampling),
+        TR: parseTimingMs(seq.tr),
+        TE: parseTimingMs(seq.te),
+        FA: parseFa(seq.fa),
+      },
+      type: optionScalar(seq.type),
+      version: optionScalar(seq.version),
       geometry,
     });
   }

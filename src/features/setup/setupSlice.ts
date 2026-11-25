@@ -13,6 +13,8 @@ export type CamrieRerunSequence = {
   geometry?: unknown;
   spinFactor?: number;
   slicePadding?: number;
+  tr?: number | null;
+  te?: number | null;
 };
 
 export type CamrieRerunSettings = {

@@ -31,6 +31,15 @@
                             "key": "CAMRIE/2d39bc29-3a7c-4e89-a6a9-1dc5fce0dea4/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d_PD-Weighted_Spin_Echo.mtrk"
                         }
                     },
+                    "edited": false,
+                    "seq_edits": {
+                        "frequency_oversampling": null,
+                        "TR": null,
+                        "TE": null,
+                        "FA": null
+                    },
+                    "type": null,
+                    "version": null,
                     "geometry": {
                         "isocenter_mm": null,
                         "fov_mm": [128, 128],
@@ -74,6 +83,15 @@
                             "key": "CAMRIE/2d39bc29-3a7c-4e89-a6a9-1dc5fce0dea4/b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e_T1-Weighted_Spin_Echo.seq"
                         }
                     },
+                    "edited": false,
+                    "seq_edits": {
+                        "frequency_oversampling": null,
+                        "TR": null,
+                        "TE": null,
+                        "FA": null
+                    },
+                    "type": null,
+                    "version": null,
                     "geometry": {
                         "isocenter_mm": null,
                         "fov_mm": [128, 128],
@@ -117,6 +135,15 @@
                             "key": "CAMRIE/2d39bc29-3a7c-4e89-a6a9-1dc5fce0dea4/c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f_T1-Weighted_Spoiled_GRE.seq"
                         }
                     },
+                    "edited": false,
+                    "seq_edits": {
+                        "frequency_oversampling": null,
+                        "TR": null,
+                        "TE": null,
+                        "FA": null
+                    },
+                    "type": null,
+                    "version": null,
                     "geometry": {
                         "isocenter_mm": null,
                         "fov_mm": [128, 128],

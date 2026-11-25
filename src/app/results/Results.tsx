@@ -151,7 +151,7 @@ function viewerOpenErrorMessage(e: unknown): string {
 const Results = ({ visible }: { visible?: boolean }) => {
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
-  const { accessToken, queueToken } = useAppSelector(
+  const { accessToken, queueToken, email } = useAppSelector(
     (state) => state.authenticate,
   );
   const results = useAppSelector((state) => state.jobs.jobs);
@@ -761,6 +761,7 @@ const Results = ({ visible }: { visible?: boolean }) => {
               key={pipelineID}
               rois={rois || []}
               pipelineID={pipelineID}
+              userKey={email}
               saveROICallback={() => {
                 if (pipelineID)
                   dispatch(

@@ -78,6 +78,7 @@ import {
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
 import { CmrButton } from "cloudmr-ux";
+import { AuthenticatedHttpClient, getEndpoints } from "cloudmr-ux/core";
 import { UploadedFile } from "cloudmr-ux/core/features/data/dataSlice";
 import { formatBytes } from "cloudmr-ux/core/common/utilities/SystemUtilities";
 import { jobActions } from "cloudmr-ux/core/features/jobs/jobsSlice";
@@ -156,29 +157,81 @@ interface SetupModelOption {
   meshMapFromZip?: Record<string, string>;
 }
 
-/** Pulse sequence row from an uploaded `.seq` file in Data storage. */
+/** Pulse sequence row from an uploaded `.seq` or `.mtrk` file in Data storage. */
 type SetupSequence = {
   id: string;
   fileName: string;
   alias: string;
   tr: string;
   te: string;
+  /** Original Data API TR/TE; used to set payload `edited` (alias changes do not count). */
+  sourceTr: string;
+  sourceTe: string;
   fa: number[];
   type: "pulseq" | "mtrk";
   uploadedFileId?: number;
 };
 
-function uploadedFileToSequence(file: UploadedFile): SetupSequence {
+function isSequenceFileName(fileName: string): boolean {
+  const n = fileName.toLowerCase();
+  return n.endsWith(".seq") || n.endsWith(".mtrk");
+}
+
+/** `options` from the Data API (`TR`/`TE` in ms, `FA` in degrees); null for mtrk until the backend fills it. */
+type SequenceFileOptions = Record<string, unknown> | null | undefined;
+
+function parseSequenceOptions(raw: unknown): SequenceFileOptions {
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+}
+
+function pickSequenceOption(options: SequenceFileOptions, ...keys: string[]): unknown {
+  if (!options) return undefined;
+  const found = Object.keys(options).find((k) => keys.includes(k.toLowerCase()));
+  return found ? options[found] : undefined;
+}
+
+function sequenceParamsFromOptions(
+  options: SequenceFileOptions,
+): Pick<SetupSequence, "tr" | "te" | "fa"> {
+  const ms = (v: unknown) => {
+    if (v == null || v === "") return "-";
+    if (typeof v === "number") return Number.isFinite(v) ? `${v}ms` : "-";
+    return String(v);
+  };
+  const fa = pickSequenceOption(options, "fa", "flipangle", "flip_angle");
+  const faList = (Array.isArray(fa) ? fa : fa == null || fa === "" ? [] : [fa])
+    .map(Number)
+    .filter(Number.isFinite);
+  return {
+    tr: ms(pickSequenceOption(options, "tr")),
+    te: ms(pickSequenceOption(options, "te")),
+    fa: faList,
+  };
+}
+
+function uploadedFileToSequence(
+  file: UploadedFile,
+  options?: SequenceFileOptions,
+): SetupSequence {
   const fileName = file.fileName;
-  const stem = fileName.replace(/\.seq$/i, "");
+  const isMtrk = fileName.toLowerCase().endsWith(".mtrk");
+  const stem = fileName.replace(/\.(seq|mtrk)$/i, "");
+  const params = sequenceParamsFromOptions(options);
   return {
     id: `seq-${file.id}`,
     fileName,
     alias: stem,
-    tr: "-",
-    te: "-",
-    fa: [],
-    type: "pulseq",
+    ...params,
+    sourceTr: params.tr,
+    sourceTe: params.te,
+    type: isMtrk ? "mtrk" : "pulseq",
     uploadedFileId: file.id,
   };
 }
@@ -824,13 +877,45 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   // end
 
   const sequenceFileSelection = useMemo(
-    () => dataFiles.filter((f) => f.fileName.toLowerCase().endsWith(".seq")),
+    () => dataFiles.filter((f) => isSequenceFileName(f.fileName)),
     [dataFiles],
   );
 
+  // Redux data slice drops `options`, so read it from the Data API directly.
+  const [sequenceOptionsById, setSequenceOptionsById] = useState<
+    Record<number, SequenceFileOptions>
+  >({});
+
+  useEffect(() => {
+    if (sequenceFileSelection.length === 0) return;
+    let cancelled = false;
+    AuthenticatedHttpClient.get<{
+      id: number;
+      filename?: string;
+      options?: unknown;
+    }[]>(getEndpoints().DATA_API)
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.data)) return;
+        const byId: Record<number, SequenceFileOptions> = {};
+        for (const row of res.data) {
+          if (isSequenceFileName(String(row?.filename ?? ""))) {
+            byId[row.id] = parseSequenceOptions(row.options);
+          }
+        }
+        setSequenceOptionsById(byId);
+      })
+      .catch((e: unknown) => console.warn("Failed to load sequence options", e));
+    return () => {
+      cancelled = true;
+    };
+  }, [sequenceFileSelection]);
+
   const storageSequences = useMemo(
-    () => sequenceFileSelection.map(uploadedFileToSequence),
-    [sequenceFileSelection],
+    () =>
+      sequenceFileSelection.map((f) =>
+        uploadedFileToSequence(f, sequenceOptionsById[f.id]),
+      ),
+    [sequenceFileSelection, sequenceOptionsById],
   );
 
   const [customSequences, setCustomSequences] = useState<SetupSequence[]>([]);
@@ -875,15 +960,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       return;
     }
 
-    if (!file.fileName.toLowerCase().endsWith(".seq")) {
-      warn("Select a .seq pulse sequence file from storage.");
+    if (!isSequenceFileName(file.fileName)) {
+      warn("Select a .seq or .mtrk pulse sequence file from storage.");
       return;
     }
 
     const match =
       allSequences.find((s) => s.uploadedFileId === file.id) ??
       allSequences.find((s) => s.fileName === file.fileName) ??
-      uploadedFileToSequence(file);
+      uploadedFileToSequence(file, sequenceOptionsById[file.id]);
 
     setSelectedSequence(match);
     setSelectedFromLibrary(true);
@@ -1295,15 +1380,21 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         (file) => file.fileName.replace(/^.*[/\\]/, "").toLowerCase() === wanted,
       );
       if (match) {
-        const base = uploadedFileToSequence(match);
-        return { ...base, alias: seq.alias || base.alias };
+        const base = uploadedFileToSequence(match, sequenceOptionsById[match.id]);
+        const tr = seq.tr != null ? `${seq.tr}ms` : base.tr;
+        const te = seq.te != null ? `${seq.te}ms` : base.te;
+        return { ...base, alias: seq.alias || base.alias, tr, te };
       }
+      const tr = seq.tr != null ? `${seq.tr}ms` : "-";
+      const te = seq.te != null ? `${seq.te}ms` : "-";
       return {
         id: `rerun-${index}-${seq.fileName}`,
         fileName: seq.fileName,
         alias: seq.alias || seq.fileName,
-        tr: "-",
-        te: "-",
+        tr,
+        te,
+        sourceTr: "-",
+        sourceTe: "-",
         fa: [],
         type: seq.fileName.toLowerCase().endsWith(".mtrk") ? "mtrk" : "pulseq",
       };
@@ -1482,12 +1573,26 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         alias: jobName,
         taskAlias: jobName,
         previewMode: false,
-        sequences: protocolSequences.map((s) => ({
-          id: s.id,
-          fileName: s.fileName ?? s.id,
-          alias: s.alias,
-          uploadedFileId: s.uploadedFileId,
-        })),
+        sequences: protocolSequences.map((s) => {
+          const opts =
+            s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined;
+          const fromApi = sequenceParamsFromOptions(opts);
+          return {
+            id: s.id,
+            fileName: s.fileName ?? s.id,
+            alias: s.alias,
+            uploadedFileId: s.uploadedFileId,
+            fa: s.fa.length ? s.fa : fromApi.fa,
+            tr: s.tr !== "-" ? s.tr : fromApi.tr,
+            te: s.te !== "-" ? s.te : fromApi.te,
+            sourceTr: s.sourceTr !== "-" ? s.sourceTr : fromApi.tr,
+            sourceTe: s.sourceTe !== "-" ? s.sourceTe : fromApi.te,
+            type: pickSequenceOption(opts, "type"),
+            version: pickSequenceOption(opts, "version"),
+            frequencyOversampling:
+              pickSequenceOption(opts, "frequency_oversampling") ?? null,
+          };
+        }),
         geometryBySequenceId: geometryById,
         bodymodelFile: selectedModelZipFile,
         marieInfo: selectedMarieInfo,
@@ -1515,6 +1620,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       selectedModelZipFile,
       selectedMarieInfo,
       dataFiles,
+      sequenceOptionsById,
       cuUnits,
       cuSelected,
     ],
@@ -2243,7 +2349,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                       }}
                       chosenFile={selectedSequence?.fileName}
                       maxCount={1}
-                      fileExtension={[".seq"]}
+                      fileExtension={[".seq", ".mtrk"]}
                       uploadHandler={sequenceUploadHandler}
                       buttonText="Choose"
                       selectStyles={selectStyles}
@@ -2373,8 +2479,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           )}
                         </Box>
 
-                        <Typography><strong>FA:</strong>&nbsp;{Array.isArray(selectedSequence.fa) ? selectedSequence.fa.join(' - ') : selectedSequence.fa}</Typography>
-                        <Typography><strong>ACC:</strong>&nbsp;1x1</Typography>
+                        <Typography><strong>FA:</strong>&nbsp;{Array.isArray(selectedSequence.fa) ? (selectedSequence.fa.join(' - ') || '-') : selectedSequence.fa}</Typography>
                       </Box>
                     </CardContent>
                   </Card>

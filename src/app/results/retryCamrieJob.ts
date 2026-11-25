@@ -62,12 +62,17 @@ function settingsFromOptions(
     .map((seq: any) => {
       const fileName = fileNameOf(seq?.file) ?? seq?.alias;
       if (!fileName) return undefined;
+      const edits = seq?.seq_edits;
+      const trRaw = edits?.TR ?? edits?.tr;
+      const teRaw = edits?.TE ?? edits?.te;
       return {
         fileName,
         alias: typeof seq?.alias === "string" && seq.alias.trim() ? seq.alias : fileName,
         geometry: seq?.geometry,
         spinFactor: typeof seq?.spin_factor === "number" ? seq.spin_factor : undefined,
         slicePadding: typeof seq?.slice_padding === "number" ? seq.slice_padding : undefined,
+        tr: typeof trRaw === "number" && Number.isFinite(trRaw) ? trRaw : undefined,
+        te: typeof teRaw === "number" && Number.isFinite(teRaw) ? teRaw : undefined,
       };
     })
     .filter(Boolean);
