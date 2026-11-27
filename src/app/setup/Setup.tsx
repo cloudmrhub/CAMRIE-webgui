@@ -14,7 +14,19 @@ import {
   type FovPlaneOrientation,
   type NiivueFrac2mmHost,
 } from "../../common/utilities/fovBoundingBoxMesh";
-import { buildCamrieBackendPayload } from "../../common/utilities/camrieBackendPayload";
+import {
+  buildCamrieBackendPayload,
+  parseTimingMs,
+  parseUploadedFileLocation,
+} from "../../common/utilities/camrieBackendPayload";
+import {
+  fetchProtocolFile,
+  isProtocolFileName,
+  protocolFileName,
+  protocolJsonToFile,
+  protocolNameFromFileName,
+  type ProtocolFileJson,
+} from "../../common/utilities/protocolFiles";
 import {
   resolveBackendWorldFrame,
   sliceCenterNiivueMmToLpsMm,
@@ -34,7 +46,9 @@ import {
   type SequenceGeometryJson,
 } from "../../common/utilities/sequenceGeometry";
 import {
+  deleteUploadedData,
   getUploadedData,
+  renameUploadedData,
   uploadData,
 } from "cloudmr-ux/core/features/data/dataActionCreation";
 import { useAppDispatch, useAppSelector } from "../../features/hooks";
@@ -100,13 +114,6 @@ import { fetchMarieZipManifest } from "../../common/utilities/marieZipManifest";
 import { convertGmshEntries } from "../../common/utilities/gmshToVtk";
 import { preprocessMarieModelZip } from "../../common/utilities/preprocessMarieModelZip";
 import { niivueSafeVolumeName } from "../../common/utilities/niivueVolumeUrl";
-import {
-  loadSavedProtocolsForUser,
-  normalizeSavedProtocolUserKey,
-  persistSavedProtocolsForUser,
-  type SavedProtocol,
-  type SavedProtocolSequenceEdits,
-} from "../../common/utilities/savedProtocolsStorage";
 import { SetupPreview } from "./SetupPreviewer";
 import { CLOUDMR_SERVER } from "../../env";
 
@@ -478,7 +485,7 @@ function fovAngleRowsForOrientation(orientation: FovPlaneOrientation): [FovAngle
 
 const Setup = ({ visible = true }: { visible?: boolean }) => {
   const dispatch = useAppDispatch();
-  const { accessToken, uploadToken, level, isAdmin, email } = useAppSelector(
+  const { accessToken, uploadToken, level, isAdmin } = useAppSelector(
     (state) => state.authenticate,
   );
   // Computing unit / counts state (for Setup UI)
@@ -933,9 +940,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     ];
   }, [storageSequences, customSequences]);
 
-  const getSequenceById = (id: string) =>
-    allSequences.find((s) => s.id === id) ?? null;
-
   const [selectedSequence, setSelectedSequence] = useState<SetupSequence | null>(null);
 
   // true only when user picked from the storage dropdown (not protocol list)
@@ -1005,9 +1009,12 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const isSequenceParamsEdited = (seq: SetupSequence) =>
     seq.tr !== seq.sourceTr || seq.te !== seq.sourceTe || !sameFa(seq.fa, seq.sourceFa);
 
-  // Only protocol entries are editable; storage sequences stay as the database has them.
+  // Protocol entries only, and only .mtrk (Pulseq .seq TR/TE/FA stay as stored).
   const canEditSelectedSequence = () =>
-    !!selectedSequence && selectedFromProtocolList && selectedProtocolSeqId === selectedSequence.id;
+    !!selectedSequence &&
+    selectedFromProtocolList &&
+    selectedProtocolSeqId === selectedSequence.id &&
+    selectedSequence.type === "mtrk";
 
   const startInlineEdit = () => {
     if (!selectedSequence || !canEditSelectedSequence()) return;
@@ -1031,8 +1038,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     );
   };
 
-  const saveInlineEdit = () => {
-    if (!selectedSequence || !canEditSelectedSequence()) return;
+  const saveInlineEdit = (): SetupSequence[] | null => {
+    if (!selectedSequence || !canEditSelectedSequence()) return null;
 
     const parseDraftMs = (label: string, v: string): string | null => {
       const t = v.trim();
@@ -1046,35 +1053,39 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     };
 
     const tr = parseDraftMs("TR", editSeqDraft.tr);
-    if (tr == null) return;
+    if (tr == null) return null;
     const te = parseDraftMs("TE", editSeqDraft.te);
-    if (te == null) return;
+    if (te == null) return null;
 
     const faParts = editSeqDraft.fa.split(",").map((p) => p.trim()).filter(Boolean);
     const fa = faParts.map(Number);
     if (fa.some((n) => !Number.isFinite(n))) {
       warn("FA must be one or more numbers separated by commas (e.g. 90, 180).");
-      return;
+      return null;
     }
 
-    applyProtocolSequenceUpdate({
+    const updated: SetupSequence = {
       ...selectedSequence,
       alias: editSeqDraft.alias.trim() || selectedSequence.alias,
       tr,
       te,
       fa,
-    });
+    };
+    applyProtocolSequenceUpdate(updated);
     setIsEditingSeq(false);
+    return protocolSequences.map((s) => (s.id === updated.id ? updated : s));
   };
 
-  const resetSequenceParams = () => {
-    if (!selectedSequence || !canEditSelectedSequence()) return;
-    applyProtocolSequenceUpdate({
+  const resetSequenceParams = (): SetupSequence[] | null => {
+    if (!selectedSequence || !canEditSelectedSequence()) return null;
+    const updated: SetupSequence = {
       ...selectedSequence,
       tr: selectedSequence.sourceTr,
       te: selectedSequence.sourceTe,
       fa: selectedSequence.sourceFa,
-    });
+    };
+    applyProtocolSequenceUpdate(updated);
+    return protocolSequences.map((s) => (s.id === updated.id ? updated : s));
   };
 
   // -- end inline edit --
@@ -1082,81 +1093,217 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   // --- Protocol Dropdown ---
   const [protocol, setProtocol] = useState<string>("");
 
-  // Saved protocols (user-created). Persisted per signed-in user in localStorage.
-  const savedProtocolUserKey = normalizeSavedProtocolUserKey(email);
-  const skipNextPersistRef = useRef(false);
-
-  const [savedProtocols, setSavedProtocols] = useState<SavedProtocol[]>(() =>
-    loadSavedProtocolsForUser(savedProtocolUserKey),
+  // Saved protocols are `.camrieprotocol.json` files in the user's Data (per user, not per browser).
+  const protocolFiles = useMemo(
+    () => dataFiles.filter((f) => isProtocolFileName(f.fileName)),
+    [dataFiles],
   );
 
-  useEffect(() => {
-    skipNextPersistRef.current = true;
-    setSavedProtocols(loadSavedProtocolsForUser(savedProtocolUserKey));
-    setProtocol("");
-    setProtocolSequences([]);
-    setGeometryBySequenceId({});
-    setSelectedSequence(null);
-    setSelectedProtocolSeqId(null);
-    setProtocolChecked({});
-  }, [savedProtocolUserKey]);
-
-  useEffect(() => {
-    if (skipNextPersistRef.current) {
-      skipNextPersistRef.current = false;
-      return;
-    }
-    persistSavedProtocolsForUser(savedProtocolUserKey, savedProtocols);
-  }, [savedProtocols, savedProtocolUserKey]);
+  const protocolValue = (fileId: string | number) => `saved-${fileId}`;
+  const protocolFileForValue = (value: string) =>
+    protocolFiles.find((f) => protocolValue(f.id) === value);
+  // Names of just-uploaded protocols; the Data list refresh lags behind the upload.
+  const savedProtocolNameRef = useRef<Record<string, string>>({});
+  const protocolNameForValue = (value: string) => {
+    const file = protocolFileForValue(value);
+    return file ? protocolNameFromFileName(file.fileName) : savedProtocolNameRef.current[value];
+  };
 
   type ProtocolOption = { value: string; label: string };
 
   const protocolOptions: ProtocolOption[] = [
     { value: "", label: "New Protocol" },
-    ...savedProtocols.map((p) => ({ value: p.id, label: p.label })),
+    ...protocolFiles.map((f) => ({
+      value: protocolValue(f.id),
+      label: protocolNameFromFileName(f.fileName),
+    })),
+    ...(protocol.startsWith("saved-") &&
+    !protocolFileForValue(protocol) &&
+    savedProtocolNameRef.current[protocol]
+      ? [{ value: protocol, label: savedProtocolNameRef.current[protocol] }]
+      : []),
   ];
 
-  const handleProtocolChange = (opt: ProtocolOption | null) => {
+  const protocolLoadRef = useRef(0);
+
+  const sequencesFromProtocolJson = (json: ProtocolFileJson) => {
+    const takenIds = new Set<string>();
+    const missing: string[] = [];
+    const loaded: SetupSequence[] = [];
+    const geom: Record<string, SequenceGeometryFormState> = {};
+    const fmtMs = (v: number | null | undefined) => (v == null ? "-" : `${v}ms`);
+    const faList = (v: unknown) =>
+      (Array.isArray(v) ? v : v == null ? [] : [v]).map(Number).filter(Number.isFinite);
+
+    for (const entry of json.sequences) {
+      const base =
+        storageSequences.find((s) => String(s.uploadedFileId) === String(entry.fileId)) ??
+        storageSequences.find((s) => s.fileName === entry.filename);
+      if (!base) {
+        missing.push(entry.filename);
+        continue;
+      }
+      let id = base.id;
+      for (let i = 1; takenIds.has(id); i++) id = `${base.id}__copy${i}`;
+      takenIds.add(id);
+
+      const e = entry.seq_edits ?? {};
+      loaded.push({
+        ...base,
+        id,
+        alias: entry.alias || base.alias,
+        tr: "TR" in e ? fmtMs(e.TR) : base.tr,
+        te: "TE" in e ? fmtMs(e.TE) : base.te,
+        fa: "FA" in e ? faList(e.FA) : base.fa,
+      });
+      try {
+        geom[id] = entry.geometry
+          ? sequenceGeometryJsonToFormState(entry.geometry)
+          : { ...defaultGeometryFromVolume };
+      } catch {
+        geom[id] = { ...defaultGeometryFromVolume };
+      }
+    }
+    return { loaded, geom, missing };
+  };
+
+  const handleProtocolChange = async (opt: ProtocolOption | null) => {
     const value = opt?.value ?? "";
+    const loadId = ++protocolLoadRef.current;
     setProtocol(value);
 
     // Reset check state when switching protocols
     setProtocolChecked({});
+    setProtocolSequences([]);
+    setSelectedSequence(null);
+    setSelectedProtocolSeqId(null);
+    setGeometryBySequenceId({});
 
-    if (value === "") {
-      setProtocolSequences([]);
-      setSelectedSequence(null);
-      setSelectedProtocolSeqId(null);
-      setGeometryBySequenceId({});
+    if (value === "") return;
+
+    const file = protocolFileForValue(value);
+    if (!file?.link) {
+      warn("Could not find a download link for this protocol. Try refreshing the page.");
       return;
     }
 
-    const saved = savedProtocols.find((p) => p.id === value);
-    if (saved) {
-      const loaded = saved.sequenceIds
-        .map((id) => getSequenceById(id))
-        .filter((s): s is SetupSequence => Boolean(s))
-        .map((s) => {
-          const e = saved.sequenceEdits?.[s.id];
-          return e ? { ...s, alias: e.alias ?? s.alias, tr: e.tr, te: e.te, fa: e.fa } : s;
-        });
-
-      setProtocolSequences(loaded);
-
-      const geom: Record<string, SequenceGeometryFormState> = {};
-      for (const s of loaded) {
-        const g = saved.sequenceGeometry?.[s.id];
-        geom[s.id] = g ? sequenceGeometryJsonToFormState(g) : { ...defaultGeometryFromVolume };
+    let json: ProtocolFileJson;
+    try {
+      json = await fetchProtocolFile(file.link);
+    } catch (e) {
+      if (loadId === protocolLoadRef.current) {
+        warn(e instanceof Error ? e.message : "Could not load protocol.");
       }
-      setGeometryBySequenceId(geom);
-
-      if (loaded.length > 0) {
-        handleSelectProtocolSequence(loaded[0]);
-      } else {
-        setSelectedSequence(null);
-        setSelectedProtocolSeqId(null);
-      }
+      return;
     }
+    if (loadId !== protocolLoadRef.current) return;
+
+    const { loaded, geom, missing } = sequencesFromProtocolJson(json);
+    setProtocolSequences(loaded);
+    setGeometryBySequenceId(geom);
+    if (loaded.length > 0) handleSelectProtocolSequence(loaded[0]);
+    if (missing.length > 0) {
+      warn(`These sequences are no longer in your Data and were skipped: ${missing.join(", ")}`);
+    }
+  };
+
+  const protocolUploadHandler = uploadHandlerFactory(uploadToken, dispatch, uploadData);
+
+  /** Uploads the current protocol list as a new Data file; resolves to its file id, or null on failure. */
+  const uploadProtocolFile = async (
+    name: string,
+    sequences: SetupSequence[] = protocolSequences,
+    geometrySource?: Record<string, SequenceGeometryFormState>,
+  ): Promise<string | null> => {
+    const toFaValue = (fa: number[]) => (fa.length === 0 ? null : fa);
+    const json: ProtocolFileJson = {
+      kind: "camrie-protocol",
+      version: 1,
+      name,
+      sequences: sequences.map((s) => {
+        const file =
+          s.uploadedFileId != null ? dataFiles.find((f) => f.id === s.uploadedFileId) : undefined;
+        const loc = file ? parseUploadedFileLocation(file.location) : null;
+        const seq_edits: ProtocolFileJson["sequences"][number]["seq_edits"] = {};
+        if (s.tr !== s.sourceTr) seq_edits.TR = parseTimingMs(s.tr);
+        if (s.te !== s.sourceTe) seq_edits.TE = parseTimingMs(s.te);
+        if (!sameFa(s.fa, s.sourceFa)) seq_edits.FA = toFaValue(s.fa);
+        return {
+          fileId: s.uploadedFileId ?? "",
+          filename: s.fileName,
+          location: loc,
+          alias: s.alias,
+          seq_edits,
+          geometry: captureSequenceGeometryForId(s.id, geometrySource),
+        };
+      }),
+    };
+
+    let newId: string | null = null;
+    try {
+      const code = await protocolUploadHandler(
+        protocolJsonToFile(json),
+        protocolFileName(name),
+        "s3",
+        undefined,
+        (res: any) => {
+          const id = res?.data?.response?.id;
+          if (id != null) newId = String(id);
+        },
+      );
+      if (code !== 200 || !newId) throw new Error(`upload returned ${code}`);
+    } catch (e) {
+      console.error("Protocol upload failed", e);
+      warn("Could not save the protocol to the server. Please try again.");
+      return null;
+    }
+    return newId;
+  };
+
+  const [savingProtocol, setSavingProtocol] = useState(false);
+  const savingProtocolRef = useRef(false);
+  const pendingPersistRef = useRef<{
+    sequences: SetupSequence[];
+    geometrySource: Record<string, SequenceGeometryFormState>;
+  } | null>(null);
+
+  const persistSavedProtocol = async (
+    sequences: SetupSequence[] = protocolSequences,
+    geometrySource?: Record<string, SequenceGeometryFormState>,
+    value: string = protocol,
+  ): Promise<void> => {
+    if (!value.startsWith("saved-")) return;
+    // Latest edit wins; it is saved once the in-flight upload finishes.
+    if (savingProtocolRef.current) {
+      pendingPersistRef.current = {
+        sequences,
+        geometrySource: geometrySource ?? geometryBySequenceId,
+      };
+      return;
+    }
+    const name = protocolNameForValue(value);
+    if (!name) return;
+
+    savingProtocolRef.current = true;
+    setSavingProtocol(true);
+    const newId = await uploadProtocolFile(name, sequences, geometrySource);
+    savingProtocolRef.current = false;
+    setSavingProtocol(false);
+    if (!newId) {
+      pendingPersistRef.current = null;
+      return;
+    }
+
+    const newValue = protocolValue(newId);
+    savedProtocolNameRef.current[newValue] = name;
+    protocolLoadRef.current++;
+    setProtocol(newValue);
+    dispatch(deleteUploadedData({ fileId: value.slice("saved-".length) as never }) as never);
+    setSuccessToastOpen(true);
+
+    const pending = pendingPersistRef.current;
+    pendingPersistRef.current = null;
+    if (pending) await persistSavedProtocol(pending.sequences, pending.geometrySource, newValue);
   };
 
   const modelZipUploadHandler = uploadHandlerFactory(uploadToken, dispatch, uploadData);
@@ -1212,11 +1359,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   //  Adding sequences to the protocol
   const [protocolSequences, setProtocolSequences] = useState<SetupSequence[]>([]);
 
-  const captureSequenceEdits = (): SavedProtocolSequenceEdits =>
-    Object.fromEntries(
-      protocolSequences.map((s) => [s.id, { alias: s.alias, tr: s.tr, te: s.te, fa: s.fa }]),
-    );
-
   const handleAddSequence = () => {
     if (!selectedSequence || isEditingSeq) return;
     if (protocolSequences.some((s) => s.id === selectedSequence.id)) return;
@@ -1251,7 +1393,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   };
 
   const handleRemoveSequenceFromProtocol = (id: string) => {
-    setProtocolSequences((prev) => prev.filter((seq) => seq.id !== id));
+    const next = protocolSequences.filter((seq) => seq.id !== id);
+    setProtocolSequences(next);
     setSelectedProtocolSeqId((cur) => (cur === id ? null : cur));
 
     setGeometryBySequenceId((prev) => {
@@ -1262,10 +1405,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     // clean up checkbox state
     setProtocolChecked((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
+      const nextChecked = { ...prev };
+      delete nextChecked[id];
+      return nextChecked;
     });
+    void persistSavedProtocol(next);
   };
 
   const handleDeleteCheckedSequences = () => {
@@ -1275,8 +1419,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     if (idsToDelete.length === 0) return;
 
-    // Remove from protocol list
-    setProtocolSequences((prev) => prev.filter((seq) => !idsToDelete.includes(seq.id)));
+    const next = protocolSequences.filter((seq) => !idsToDelete.includes(seq.id));
+    setProtocolSequences(next);
     setSelectedProtocolSeqId((cur) =>
       cur != null && idsToDelete.includes(cur) ? null : cur,
     );
@@ -1289,10 +1433,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     // Clean up checkbox state
     setProtocolChecked((prev) => {
-      const next = { ...prev };
-      idsToDelete.forEach((id) => delete next[id]);
-      return next;
+      const nextChecked = { ...prev };
+      idsToDelete.forEach((id) => delete nextChecked[id]);
+      return nextChecked;
     });
+    void persistSavedProtocol(next);
   };
 
 
@@ -1303,20 +1448,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const [saveProtocolResumeQueue, setSaveProtocolResumeQueue] = useState(false);
   const [queueSaveProtocolPromptOpen, setQueueSaveProtocolPromptOpen] = useState(false);
 
-  const handleSaveProtocolClick = () => {
-    // Saved protocol: update in place, no dialog
+  const handleSaveProtocolClick = async () => {
+    // Saved protocol: no update API, so upload a replacement then delete the old file.
     if (protocol.startsWith("saved-")) {
-      const ids = protocolSequences.map((s) => s.id);
-      const sequenceGeometry = Object.fromEntries(
-        ids.map((id) => [id, captureSequenceGeometryForId(id)]),
-      );
-      const sequenceEdits = captureSequenceEdits();
-      setSavedProtocols((prev) =>
-        prev.map((p) =>
-          p.id === protocol ? { ...p, sequenceIds: ids, sequenceGeometry, sequenceEdits } : p
-        )
-      );
-      setSuccessToastOpen(true);
+      await persistSavedProtocol();
       return;
     }
     // New Protocol: open dialog to create a saved protocol
@@ -1344,16 +1479,21 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const saveEditProtocolName = () => {
     const name = editProtocolNameDraft.trim();
     if (!name) return;
-    const otherNames = savedProtocols
-      .filter((p) => p.id !== protocol)
-      .map((p) => p.label.toLowerCase());
+    const otherNames = protocolOptions
+      .filter((o) => o.value && o.value !== protocol)
+      .map((o) => o.label.toLowerCase());
     if (otherNames.includes(name.toLowerCase())) {
       setEditProtocolNameError("A protocol with this name already exists.");
       return;
     }
+    if (!protocol.startsWith("saved-")) return;
     setEditProtocolNameError("");
-    setSavedProtocols((prev) =>
-      prev.map((p) => (p.id === protocol ? { ...p, label: name } : p))
+    savedProtocolNameRef.current[protocol] = name;
+    dispatch(
+      renameUploadedData({
+        fileId: protocol.slice("saved-".length) as never,
+        newName: protocolFileName(name),
+      }) as never,
     );
     setIsEditingProtocolName(false);
   };
@@ -1365,9 +1505,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   };
 
   const handleDeleteProtocol = (id: string) => {
-    if (!id.startsWith("saved-")) return;
-    setSavedProtocols((prev) => prev.filter((p) => p.id !== id));
+    const file = protocolFileForValue(id);
+    if (!file) return;
+    dispatch(deleteUploadedData({ fileId: file.id }) as never);
     if (protocol === id) {
+      protocolLoadRef.current++;
       setProtocol("");
       setProtocolSequences([]);
       setGeometryBySequenceId({});
@@ -1554,7 +1696,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
    * See `bodyModelIsocenter.ts`.
    */
   const captureSequenceGeometryForId = useCallback(
-    (sequenceId: string): SequenceGeometryJson => {
+    (
+      sequenceId: string,
+      geometrySource?: Record<string, SequenceGeometryFormState>,
+    ): SequenceGeometryJson => {
       let isocenter: [number, number, number] | null = null;
       let backendWorld: ReturnType<typeof resolveBackendWorldFrame> | undefined;
       let volumeFrame: ReturnType<typeof volumeVoxelFrameMm> | null = null;
@@ -1586,7 +1731,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       } catch {
         /* volume not ready */
       }
-      const form = geometryBySequenceId[sequenceId] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM;
+      const form =
+        (geometrySource ?? geometryBySequenceId)[sequenceId] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM;
       return buildSequenceGeometryJson(
         formStateToCaptureInput(form, isocenter, backendWorld, volumeFrame),
       );
@@ -1682,32 +1828,32 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     [protocolSequences.length, protocolOptions, protocol, buildQueuePayload],
   );
 
-  const confirmSaveProtocol = () => {
+  const confirmSaveProtocol = async () => {
     const name = saveProtocolNameDraft.trim();
     if (!name) {
       setSaveProtocolError("Please enter a protocol name.");
       return;
     }
-    if (savedProtocols.some((p) => p.label.toLowerCase() === name.toLowerCase())) {
+    if (/[\\/]/.test(name)) {
+      setSaveProtocolError("Protocol name cannot contain / or \\.");
+      return;
+    }
+    if (protocolOptions.some((o) => o.value && o.label.toLowerCase() === name.toLowerCase())) {
       setSaveProtocolError("A protocol with this name already exists.");
       return;
     }
+    if (savingProtocolRef.current) return;
 
-    const ids = protocolSequences.map((s) => s.id);
-    const sequenceGeometry = Object.fromEntries(
-      ids.map((id) => [id, captureSequenceGeometryForId(id)]),
-    );
+    savingProtocolRef.current = true;
+    setSavingProtocol(true);
+    const newId = await uploadProtocolFile(name);
+    savingProtocolRef.current = false;
+    setSavingProtocol(false);
+    if (!newId) return;
 
-    const newProtocol: SavedProtocol = {
-      id: `saved-${Date.now()}`,
-      label: name,
-      sequenceIds: ids,
-      sequenceGeometry,
-      sequenceEdits: captureSequenceEdits(),
-    };
-
-    setSavedProtocols((prev) => [...prev, newProtocol]);
-    setProtocol(newProtocol.id);
+    savedProtocolNameRef.current[protocolValue(newId)] = name;
+    protocolLoadRef.current++;
+    setProtocol(protocolValue(newId));
     setSaveProtocolOpen(false);
     setSaveProtocolNameDraft("");
     setSaveProtocolError("");
@@ -1944,6 +2090,31 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     ],
   );
 
+  const [editingProtocolAliasId, setEditingProtocolAliasId] = useState<string | null>(null);
+  const [protocolAliasDraft, setProtocolAliasDraft] = useState("");
+
+  const startEditProtocolSeqAlias = (seq: SetupSequence) => {
+    setEditingProtocolAliasId(seq.id);
+    setProtocolAliasDraft(seq.alias ?? "");
+  };
+
+  const cancelEditProtocolSeqAlias = () => {
+    setEditingProtocolAliasId(null);
+    setProtocolAliasDraft("");
+  };
+
+  const saveProtocolSeqAlias = (seq: SetupSequence) => {
+    const name = protocolAliasDraft.trim();
+    if (!name) {
+      warn("Please enter an alias.");
+      return;
+    }
+    const updated = { ...seq, alias: name };
+    applyProtocolSequenceUpdate(updated);
+    setEditingProtocolAliasId(null);
+    void persistSavedProtocol(protocolSequences.map((s) => (s.id === updated.id ? updated : s)));
+  };
+
   //-- handler for Duplicating Sequence in Protocol ---
   const handleDuplicateSequenceInProtocol = (seq: SetupSequence) => {
     // build ids that already exist in protocol + customs (avoid collisions)
@@ -1975,25 +2146,21 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       fileName: seq.fileName, // keep original file name; only alias gets _copy
     };
 
-    // 1) store it in the separate "custom" list (your caveat)
+    const idx = protocolSequences.findIndex((s) => s.id === seq.id);
+    const nextSequences = [...protocolSequences];
+    if (idx === -1) nextSequences.push(duplicated);
+    else nextSequences.splice(idx + 1, 0, duplicated);
+
+    const nextGeometry = {
+      ...geometryBySequenceId,
+      [newId]: { ...(geometryBySequenceId[seq.id] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM) },
+    };
+
     setCustomSequences((prev) => [...prev, duplicated]);
-
-    // 2) also insert it into the protocol list right after the original
-    setProtocolSequences((prev) => {
-      const idx = prev.findIndex((s) => s.id === seq.id);
-      if (idx === -1) return [...prev, duplicated];
-      const next = [...prev];
-      next.splice(idx + 1, 0, duplicated);
-      return next;
-    });
-
-    setGeometryBySequenceId((prev) => ({
-      ...prev,
-      [newId]: { ...(prev[seq.id] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM) },
-    }));
-
-    // 3) optionally auto-select it in the details card
+    setProtocolSequences(nextSequences);
+    setGeometryBySequenceId(nextGeometry);
     handleSelectProtocolSequence(duplicated);
+    void persistSavedProtocol(nextSequences, nextGeometry);
   };
   // --end --
 
@@ -2421,7 +2588,14 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                               <>
                                 {isSequenceParamsEdited(selectedSequence) && (
                                   <Tooltip title="Reset TR, TE and FA to original">
-                                    <IconButton aria-label="reset" onClick={resetSequenceParams}>
+                                    <IconButton
+                                      aria-label="reset"
+                                      disabled={savingProtocol}
+                                      onClick={() => {
+                                        const next = resetSequenceParams();
+                                        if (next && isSavedProtocol) void persistSavedProtocol(next);
+                                      }}
+                                    >
                                       <RestartAltIcon />
                                     </IconButton>
                                   </Tooltip>
@@ -2434,8 +2608,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                               </>
                             ) : (
                               <>
-                                <Tooltip title="Save">
-                                  <IconButton aria-label="save" onClick={saveInlineEdit}>
+                                <Tooltip title="Save in this protocol">
+                                  <IconButton
+                                    aria-label="save"
+                                    disabled={savingProtocol}
+                                    onClick={() => {
+                                      const next = saveInlineEdit();
+                                      if (next && isSavedProtocol) void persistSavedProtocol(next);
+                                    }}
+                                  >
                                     <SaveIcon />
                                   </IconButton>
                                 </Tooltip>
@@ -2574,13 +2755,23 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
               <Box sx={{ pt: 3, pb: 3 }}>
                 {/* Inline row for label, upload, clear, checkbox */}
-                <Box sx={{ display: "flex", flexDirection: { xs: "column", sm: "row" }, alignItems: { xs: "stretch", sm: "center" }, gap: 1, pb: 2, width: "100%", minWidth: 0 }}>
+                <Box
+                  sx={{
+                    display: "flex",
+                    flexDirection: { xs: "column", sm: "row" },
+                    alignItems: { xs: "stretch", sm: "center" },
+                    gap: 1,
+                    pb: 2,
+                    width: "100%",
+                    minWidth: 0,
+                  }}
+                >
 
                   <CmrLabel style={{ marginRight: "10px" }}>
                     Protocol:
                   </CmrLabel>
 
-                  <Box sx={{ minWidth: { xs: 0, sm: 150 }, width: { xs: "100%", sm: 280 }, maxWidth: "100%", flex: 1 }}>
+                  <Box sx={{ width: { xs: "100%", sm: 364 }, minWidth: 0, maxWidth: "100%" }}>
                     <Select
                       value={protocolOptions.find((o) => o.value === protocol) ?? protocolOptions[0]}
                       onChange={handleProtocolChange}
@@ -2609,6 +2800,20 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                       styles={{
                         ...selectStyles,
                         container: (base: any) => ({ ...base, width: "100%" }),
+                        singleValue: (base: any) => ({
+                          ...base,
+                          color: "rgba(0, 0, 0, 0.87)",
+                          fontWeight: 400,
+                          fontFamily: "Inter, Roboto, Helvetica, Arial, sans-serif",
+                        }),
+                        input: (base: any) => ({
+                          ...base,
+                          color: "rgba(0, 0, 0, 0.87)",
+                        }),
+                        placeholder: (base: any) => ({
+                          ...base,
+                          color: "#999",
+                        }),
                       }}
                       menuPortalTarget={document.body}
                       menuPosition="fixed"
@@ -2715,14 +2920,80 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                                 }}
                               /> */}
 
-                                <Typography sx={{ flex: 1 }}>
-                                  {seq.alias}
-                                </Typography>
+                                {editingProtocolAliasId === seq.id ? (
+                                  <TextField
+                                    size="small"
+                                    value={protocolAliasDraft}
+                                    autoFocus
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => setProtocolAliasDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        saveProtocolSeqAlias(seq);
+                                      }
+                                      if (e.key === "Escape") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        cancelEditProtocolSeqAlias();
+                                      }
+                                    }}
+                                    sx={{ flex: 1, minWidth: 0 }}
+                                  />
+                                ) : (
+                                  <Typography sx={{ flex: 1, minWidth: 0 }} noWrap>
+                                    {seq.alias}
+                                  </Typography>
+                                )}
 
+                                {editingProtocolAliasId === seq.id ? (
+                                  <>
+                                    <Tooltip title="Save alias">
+                                      <IconButton
+                                        size="small"
+                                        disabled={savingProtocol}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          saveProtocolSeqAlias(seq);
+                                        }}
+                                        sx={{ ml: 0.5 }}
+                                      >
+                                        <SaveIcon fontSize="small" />
+                                      </IconButton>
+                                    </Tooltip>
+                                    <Tooltip title="Cancel">
+                                      <IconButton
+                                        size="small"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          cancelEditProtocolSeqAlias();
+                                        }}
+                                      >
+                                        <CloseIcon fontSize="small" />
+                                      </IconButton>
+                                    </Tooltip>
+                                  </>
+                                ) : (
+                                  <Tooltip title="Edit alias">
+                                    <IconButton
+                                      size="small"
+                                      disabled={savingProtocol}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        startEditProtocolSeqAlias(seq);
+                                      }}
+                                      sx={{ ml: 0.5 }}
+                                    >
+                                      <EditIcon fontSize="small" />
+                                    </IconButton>
+                                  </Tooltip>
+                                )}
 
                                 <Tooltip title="Duplicate">
                                   <IconButton
                                     size="small"
+                                    disabled={savingProtocol}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleDuplicateSequenceInProtocol(seq);
@@ -2735,6 +3006,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
                                 <IconButton
                                   size="small"
+                                  disabled={savingProtocol}
                                   onClick={(e) => {
                                     e.stopPropagation(); // don't select row when deleting
                                     handleRemoveSequenceFromProtocol(seq.id);

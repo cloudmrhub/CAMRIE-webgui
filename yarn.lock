@@ -4072,10 +4072,10 @@ cliui@^7.0.2:
     strip-ansi "^6.0.0"
     wrap-ansi "^7.0.0"
 
-cloudmr-ux@6.2.8:
-  version "6.2.8"
-  resolved "https://registry.npmjs.org/cloudmr-ux/-/cloudmr-ux-6.2.8.tgz"
-  integrity sha512-fxqSzTe4WgLUfjYhDFGX2Vc/FFst8nj6BHLn7l1G3gPpuFd1dtqtag3DiSdkkKPofnIAzqV7NkQa1hIBaA9a6A==
+cloudmr-ux@6.2.9:
+  version "6.2.9"
+  resolved "https://registry.npmjs.org/cloudmr-ux/-/cloudmr-ux-6.2.9.tgz"
+  integrity sha512-e9R+z/JSSOBq9G/o9DaRQvZXplekz1JwJ4ECfF4fx6aX495FEae0RQAVz+FR8sR1LB316e5IESadcsM7k6Pwwg==
   dependencies:
     "@fortawesome/fontawesome-svg-core" "^6.7.2"
     "@fortawesome/free-solid-svg-icons" "^6.7.2"

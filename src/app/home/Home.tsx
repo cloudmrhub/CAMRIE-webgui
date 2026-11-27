@@ -5,6 +5,7 @@ import { CmrCollapse, CmrPanel } from "cloudmr-ux";
 import { useAppSelector } from "../../features/hooks";
 import { Box, Card, CardContent, CardHeader, Typography } from "@mui/material";
 import { CLOUDMR_SERVER } from "../../env";
+import { isProtocolFileName } from "../../common/utilities/protocolFiles";
 
 const APP_NAME = "CAMRIE";
 
@@ -205,6 +206,7 @@ const Home = () => {
         headerTextColor="#333"
         headerIconColor="#1578A1"
         checkboxCheckedColor="#1578A1"
+        fileFilter={(file) => !isProtocolFileName(file.fileName)}
       />
 
       <div style={{ height: "69px" }}></div>
