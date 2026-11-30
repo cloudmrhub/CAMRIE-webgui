@@ -226,6 +226,90 @@ function sequenceParamsFromOptions(
   };
 }
 
+type OptionTriple = [number, number, number];
+
+/** First value is frequency, second is phase, third is slice. */
+function optionTriple(options: SequenceFileOptions, ...keys: string[]): OptionTriple | null {
+  const raw = pickSequenceOption(options, ...keys);
+  if (!Array.isArray(raw) || raw.length < 3) return null;
+  const nums = raw.slice(0, 3).map(Number);
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return [nums[0], nums[1], nums[2]];
+}
+
+function formatOptionTriple(nums: OptionTriple | null, unit?: string): string | null {
+  if (!nums) return null;
+  const text = nums.join(" × ");
+  return unit ? `${text} ${unit}` : text;
+}
+
+/** Display only. `options.FOV` is millimetres [frequency, phase, slice]. */
+function formatSequenceFov(options: SequenceFileOptions): string | null {
+  return formatOptionTriple(optionTriple(options, "fov"), "mm");
+}
+
+/** Display only. `options.matrixSize` is [frequency pixels, phase pixels, slices]. */
+function formatSequenceMatrix(options: SequenceFileOptions): string | null {
+  return formatOptionTriple(optionTriple(options, "matrixsize"));
+}
+
+/** Display only. `options.resolution` is [frequency mm/px, phase mm/px, slice mm]. */
+function formatSequenceResolution(options: SequenceFileOptions): string | null {
+  return formatOptionTriple(optionTriple(options, "resolution"), "mm");
+}
+
+/**
+ * Database supplies `FOV`, `matrixSize`, and `resolution`, with FOV = matrixSize × resolution.
+ * The third resolution value is the slice thickness. Gap stays 0 so the stack depth is the slice FOV.
+ */
+function sequenceAcquisitionFromOptions(options: SequenceFileOptions): {
+  fovMm: OptionTriple;
+  matrix: OptionTriple;
+  resolutionMm: OptionTriple;
+} | null {
+  const fovMm = optionTriple(options, "fov");
+  const matrixRaw = optionTriple(options, "matrixsize");
+  const resolutionMm = optionTriple(options, "resolution");
+  if (!fovMm || !matrixRaw || !resolutionMm) return null;
+  const matrix = matrixRaw.map((n) => Math.round(n)) as OptionTriple;
+  if (fovMm.some((n) => n <= 0) || resolutionMm.some((n) => n <= 0) || matrix.some((n) => n < 1)) {
+    return null;
+  }
+  return { fovMm, matrix, resolutionMm };
+}
+
+function geometryWithAcquisition(
+  form: SequenceGeometryFormState,
+  options: SequenceFileOptions,
+): SequenceGeometryFormState {
+  const acq = sequenceAcquisitionFromOptions(options);
+  if (!acq) return form;
+  const [px, py, slices] = acq.matrix;
+  const [resX, resY, sliceThicknessMm] = acq.resolutionMm;
+  const next: SequenceGeometryFormState = {
+    ...form,
+    fovPixelsX: px,
+    fovPixelsY: py,
+    fovResXMM: resX,
+    fovResYMM: resY,
+    sagittalNumSlices: slices,
+    sagittalSliceThicknessMm: sliceThicknessMm,
+    sagittalSliceGapPct: 0,
+  };
+  if (
+    form.fovPixelsX === next.fovPixelsX &&
+    form.fovPixelsY === next.fovPixelsY &&
+    form.fovResXMM === next.fovResXMM &&
+    form.fovResYMM === next.fovResYMM &&
+    form.sagittalNumSlices === next.sagittalNumSlices &&
+    form.sagittalSliceThicknessMm === next.sagittalSliceThicknessMm &&
+    form.sagittalSliceGapPct === next.sagittalSliceGapPct
+  ) {
+    return form;
+  }
+  return next;
+}
+
 function uploadedFileToSequence(
   file: UploadedFile,
   options?: SequenceFileOptions,
@@ -263,6 +347,9 @@ function indexOfPreferredMarieVolume(entries: [string, string][]): number {
 
 /** Space between Field of View geometry sections via `margin-top` (intro sits flush above Orientation). */
 const FOV_GEOMETRY_SECTION_MARGIN_TOP = "1rem";
+
+/** Developer switch for the Phase Encoding and Frequency Encoding sections. */
+const SHOW_PHASE_FREQUENCY_ENCODING = false;
 
 /** Matches `fovBoundingBoxMesh` rotation clamps (interactive drag + backend). */
 const FOV_ANGULATION_DEG_MIN = -89.5;
@@ -1006,8 +1093,23 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const sameFa = (a: number[], b: number[]) =>
     a.length === b.length && a.every((v, i) => v === b[i]);
 
-  const isSequenceParamsEdited = (seq: SetupSequence) =>
-    seq.tr !== seq.sourceTr || seq.te !== seq.sourceTe || !sameFa(seq.fa, seq.sourceFa);
+  // Data API `options` win. The copy on the sequence is only used before that response arrives.
+  const databaseOriginals = (seq: SetupSequence) => {
+    const fromApi =
+      seq.uploadedFileId != null
+        ? sequenceParamsFromOptions(sequenceOptionsById[seq.uploadedFileId])
+        : { tr: "-", te: "-", fa: [] as number[] };
+    return {
+      tr: fromApi.tr !== "-" ? fromApi.tr : seq.sourceTr,
+      te: fromApi.te !== "-" ? fromApi.te : seq.sourceTe,
+      fa: fromApi.fa.length ? fromApi.fa : seq.sourceFa,
+    };
+  };
+
+  const isSequenceParamsEdited = (seq: SetupSequence) => {
+    const source = databaseOriginals(seq);
+    return seq.tr !== source.tr || seq.te !== source.te || !sameFa(seq.fa, source.fa);
+  };
 
   // Protocol entries only, and only .mtrk (Pulseq .seq TR/TE/FA stay as stored).
   const canEditSelectedSequence = () =>
@@ -1029,9 +1131,12 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const applyProtocolSequenceUpdate = (updated: SetupSequence) => {
     setSelectedSequence(updated);
-    setProtocolSequences((prev) =>
-      prev.map((s) => (s.id === updated.id ? updated : s)),
-    );
+    const base = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences;
+    const next = base.map((s) => (s.id === updated.id ? updated : s));
+    protocolSequencesRef.current = next;
+    setProtocolSequences(next);
     // Duplicates only exist in customSequences, so keep that copy in sync.
     setCustomSequences((prev) =>
       prev.map((s) => (s.id === updated.id ? updated : s)),
@@ -1073,19 +1178,23 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     };
     applyProtocolSequenceUpdate(updated);
     setIsEditingSeq(false);
-    return protocolSequences.map((s) => (s.id === updated.id ? updated : s));
+    return protocolSequencesRef.current;
   };
 
   const resetSequenceParams = (): SetupSequence[] | null => {
     if (!selectedSequence || !canEditSelectedSequence()) return null;
+    const source = databaseOriginals(selectedSequence);
     const updated: SetupSequence = {
       ...selectedSequence,
-      tr: selectedSequence.sourceTr,
-      te: selectedSequence.sourceTe,
-      fa: selectedSequence.sourceFa,
+      tr: source.tr,
+      te: source.te,
+      fa: source.fa,
+      sourceTr: source.tr,
+      sourceTe: source.te,
+      sourceFa: source.fa,
     };
     applyProtocolSequenceUpdate(updated);
-    return protocolSequences.map((s) => (s.id === updated.id ? updated : s));
+    return protocolSequencesRef.current;
   };
 
   // -- end inline edit --
@@ -1156,12 +1265,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         te: "TE" in e ? fmtMs(e.TE) : base.te,
         fa: "FA" in e ? faList(e.FA) : base.fa,
       });
+      const options =
+        base.uploadedFileId != null ? sequenceOptionsById[base.uploadedFileId] : undefined;
       try {
-        geom[id] = entry.geometry
-          ? sequenceGeometryJsonToFormState(entry.geometry)
-          : { ...defaultGeometryFromVolume };
+        geom[id] = geometryWithAcquisition(
+          entry.geometry
+            ? sequenceGeometryJsonToFormState(entry.geometry)
+            : { ...defaultGeometryFromVolume },
+          options,
+        );
       } catch {
-        geom[id] = { ...defaultGeometryFromVolume };
+        geom[id] = geometryWithAcquisition({ ...defaultGeometryFromVolume }, options);
       }
     }
     return { loaded, geom, missing };
@@ -1174,6 +1288,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     // Reset check state when switching protocols
     setProtocolChecked({});
+    protocolSequencesRef.current = [];
     setProtocolSequences([]);
     setSelectedSequence(null);
     setSelectedProtocolSeqId(null);
@@ -1199,6 +1314,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     if (loadId !== protocolLoadRef.current) return;
 
     const { loaded, geom, missing } = sequencesFromProtocolJson(json);
+    protocolSequencesRef.current = loaded;
     setProtocolSequences(loaded);
     setGeometryBySequenceId(geom);
     if (loaded.length > 0) handleSelectProtocolSequence(loaded[0]);
@@ -1209,14 +1325,13 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const protocolUploadHandler = uploadHandlerFactory(uploadToken, dispatch, uploadData);
 
-  /** Uploads the current protocol list as a new Data file; resolves to its file id, or null on failure. */
-  const uploadProtocolFile = async (
+  const buildProtocolFileJson = (
     name: string,
-    sequences: SetupSequence[] = protocolSequences,
+    sequences: SetupSequence[],
     geometrySource?: Record<string, SequenceGeometryFormState>,
-  ): Promise<string | null> => {
+  ): ProtocolFileJson => {
     const toFaValue = (fa: number[]) => (fa.length === 0 ? null : fa);
-    const json: ProtocolFileJson = {
+    return {
       kind: "camrie-protocol",
       version: 1,
       name,
@@ -1224,10 +1339,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         const file =
           s.uploadedFileId != null ? dataFiles.find((f) => f.id === s.uploadedFileId) : undefined;
         const loc = file ? parseUploadedFileLocation(file.location) : null;
+        const source = databaseOriginals(s);
         const seq_edits: ProtocolFileJson["sequences"][number]["seq_edits"] = {};
-        if (s.tr !== s.sourceTr) seq_edits.TR = parseTimingMs(s.tr);
-        if (s.te !== s.sourceTe) seq_edits.TE = parseTimingMs(s.te);
-        if (!sameFa(s.fa, s.sourceFa)) seq_edits.FA = toFaValue(s.fa);
+        if (s.tr !== source.tr) seq_edits.TR = parseTimingMs(s.tr);
+        if (s.te !== source.te) seq_edits.TE = parseTimingMs(s.te);
+        if (!sameFa(s.fa, source.fa)) seq_edits.FA = toFaValue(s.fa);
         return {
           fileId: s.uploadedFileId ?? "",
           filename: s.fileName,
@@ -1238,6 +1354,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         };
       }),
     };
+  };
+
+  /** Uploads the current protocol list as a new Data file; resolves to its file id, or null on failure. */
+  const uploadProtocolFile = async (
+    name: string,
+    sequences: SetupSequence[] = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences,
+    geometrySource?: Record<string, SequenceGeometryFormState>,
+  ): Promise<string | null> => {
+    const json = buildProtocolFileJson(name, sequences, geometrySource);
 
     let newId: string | null = null;
     try {
@@ -1268,12 +1395,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   } | null>(null);
 
   const persistSavedProtocol = async (
-    sequences: SetupSequence[] = protocolSequences,
+    sequences: SetupSequence[] = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences,
     geometrySource?: Record<string, SequenceGeometryFormState>,
     value: string = protocol,
   ): Promise<void> => {
+    protocolSequencesRef.current = sequences;
     if (!value.startsWith("saved-")) return;
-    // Latest edit wins; it is saved once the in-flight upload finishes.
+    // Latest edit wins; it is saved once the in-flight save finishes.
     if (savingProtocolRef.current) {
       pendingPersistRef.current = {
         sequences,
@@ -1358,18 +1488,59 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   //  Adding sequences to the protocol
   const [protocolSequences, setProtocolSequences] = useState<SetupSequence[]>([]);
+  // Queue preview reads this. Saved-protocol uploads replace the Data file and can
+  // refresh options before React state catches up; the ref is the list that was saved.
+  const protocolSequencesRef = useRef<SetupSequence[]>([]);
+
+  // Entries added before Data `options` loaded have "-" originals; fill them in once known.
+  useEffect(() => {
+    const withSources = (s: SetupSequence): SetupSequence => {
+      if (s.uploadedFileId == null) return s;
+      const p = sequenceParamsFromOptions(sequenceOptionsById[s.uploadedFileId]);
+      let next = s;
+      if (s.sourceTr === "-" && p.tr !== "-") {
+        next = { ...next, sourceTr: p.tr, tr: s.tr === "-" ? p.tr : s.tr };
+      }
+      if (s.sourceTe === "-" && p.te !== "-") {
+        next = { ...next, sourceTe: p.te, te: s.te === "-" ? p.te : s.te };
+      }
+      if (s.sourceFa.length === 0 && p.fa.length > 0) {
+        next = { ...next, sourceFa: p.fa, fa: s.fa.length === 0 ? p.fa : s.fa };
+      }
+      return next;
+    };
+    setProtocolSequences((prev) => {
+      const base = protocolSequencesRef.current.length ? protocolSequencesRef.current : prev;
+      const next = base.map(withSources);
+      protocolSequencesRef.current = next;
+      return next.some((s, i) => s !== prev[i]) ? next : prev;
+    });
+    setSelectedSequence((cur) => {
+      if (!cur) return cur;
+      const fromRef = protocolSequencesRef.current.find((s) => s.id === cur.id);
+      const next = withSources(fromRef ?? cur);
+      return next === cur ? cur : next;
+    });
+  }, [sequenceOptionsById]);
 
   const handleAddSequence = () => {
     if (!selectedSequence || isEditingSeq) return;
-    if (protocolSequences.some((s) => s.id === selectedSequence.id)) return;
+    const current = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences;
+    if (current.some((s) => s.id === selectedSequence.id)) return;
 
-    const seq = selectedSequence;
-
-    setProtocolSequences((prev) => [...prev, seq]);
+    const seq = { ...selectedSequence };
+    const next = [...current, seq];
+    protocolSequencesRef.current = next;
+    setProtocolSequences(next);
 
     setGeometryBySequenceId((prev) => ({
       ...prev,
-      [seq.id]: prev[seq.id] ?? { ...defaultGeometryFromVolume },
+      [seq.id]: geometryWithAcquisition(
+        prev[seq.id] ?? { ...defaultGeometryFromVolume },
+        seq.uploadedFileId != null ? sequenceOptionsById[seq.uploadedFileId] : undefined,
+      ),
     }));
 
     // default to unchecked (false)
@@ -1393,7 +1564,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   };
 
   const handleRemoveSequenceFromProtocol = (id: string) => {
-    const next = protocolSequences.filter((seq) => seq.id !== id);
+    const next = (protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences
+    ).filter((seq) => seq.id !== id);
+    protocolSequencesRef.current = next;
     setProtocolSequences(next);
     setSelectedProtocolSeqId((cur) => (cur === id ? null : cur));
 
@@ -1419,7 +1594,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     if (idsToDelete.length === 0) return;
 
-    const next = protocolSequences.filter((seq) => !idsToDelete.includes(seq.id));
+    const next = (protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences
+    ).filter((seq) => !idsToDelete.includes(seq.id));
+    protocolSequencesRef.current = next;
     setProtocolSequences(next);
     setSelectedProtocolSeqId((cur) =>
       cur != null && idsToDelete.includes(cur) ? null : cur,
@@ -1511,6 +1690,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     if (protocol === id) {
       protocolLoadRef.current++;
       setProtocol("");
+      protocolSequencesRef.current = [];
       setProtocolSequences([]);
       setGeometryBySequenceId({});
       setSelectedSequence(null);
@@ -1591,10 +1771,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       if (typeof seq.slicePadding === "number" && Number.isFinite(seq.slicePadding)) {
         form.slicePadding = seq.slicePadding;
       }
-      geom[id] = form;
+      const fileId = sequences[index].uploadedFileId;
+      geom[id] = geometryWithAcquisition(
+        form,
+        fileId != null ? sequenceOptionsById[fileId] : undefined,
+      );
     });
 
     setProtocol("");
+    protocolSequencesRef.current = sequences;
     setProtocolSequences(sequences);
     setGeometryBySequenceId(geom);
     setProtocolChecked({});
@@ -1669,13 +1854,51 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       const next = { ...prev };
       for (const s of protocolSequences) {
         if (next[s.id] === undefined) {
-          next[s.id] = { ...defaultGeometryFromVolume };
+          next[s.id] = geometryWithAcquisition(
+            { ...defaultGeometryFromVolume },
+            s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined,
+          );
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [protocolSequences, defaultGeometryFromVolume]);
+  }, [protocolSequences, defaultGeometryFromVolume, sequenceOptionsById]);
+
+  // Options can arrive after geometry was seeded from the volume. Keep orientation and position.
+  const acquisitionSyncedRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    const synced = acquisitionSyncedRef.current;
+    const live = new Set(protocolSequences.map((s) => s.id));
+    for (const id of Object.keys(synced)) {
+      if (!live.has(id)) delete synced[id];
+    }
+    const pending: { id: string; options: SequenceFileOptions; sig: string }[] = [];
+    for (const s of protocolSequences) {
+      if (s.uploadedFileId == null) continue;
+      const options = sequenceOptionsById[s.uploadedFileId];
+      const acq = sequenceAcquisitionFromOptions(options);
+      if (!acq) continue;
+      const sig = `${acq.fovMm.join(",")}|${acq.matrix.join(",")}|${acq.resolutionMm.join(",")}`;
+      if (synced[s.id] === sig) continue;
+      pending.push({ id: s.id, options, sig });
+    }
+    if (pending.length === 0) return;
+    setGeometryBySequenceId((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const item of pending) {
+        const cur = next[item.id];
+        if (!cur) continue;
+        const patched = geometryWithAcquisition(cur, item.options);
+        if (patched === cur) continue;
+        next[item.id] = patched;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+    for (const item of pending) synced[item.id] = item.sig;
+  }, [protocolSequences, sequenceOptionsById]);
 
   const sequenceFovXMM = useMemo(
     () => Math.max(0, Math.round(activeForm.fovPixelsX) * activeForm.fovResXMM),
@@ -1733,39 +1956,45 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       }
       const form =
         (geometrySource ?? geometryBySequenceId)[sequenceId] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM;
-      return buildSequenceGeometryJson(
-        formStateToCaptureInput(form, isocenter, backendWorld, volumeFrame),
-      );
+      const seq = protocolSequencesRef.current.find((s) => s.id === sequenceId);
+      const options =
+        seq?.uploadedFileId != null ? sequenceOptionsById[seq.uploadedFileId] : undefined;
+      const acq = sequenceAcquisitionFromOptions(options);
+      return buildSequenceGeometryJson({
+        ...formStateToCaptureInput(form, isocenter, backendWorld, volumeFrame),
+        ...(acq ? { acquisition: acq } : {}),
+      });
     },
-    [geometryBySequenceId],
+    [geometryBySequenceId, sequenceOptionsById],
   );
 
   const buildQueuePayload = useCallback(
     (jobName: string) => {
+      const sequences = protocolSequencesRef.current.length
+        ? protocolSequencesRef.current
+        : protocolSequences;
       const geometryById = Object.fromEntries(
-        protocolSequences.map((s) => [s.id, captureSequenceGeometryForId(s.id)]),
+        sequences.map((s) => [s.id, captureSequenceGeometryForId(s.id)]),
       );
       const payload = buildCamrieBackendPayload({
         alias: jobName,
         taskAlias: jobName,
         previewMode: false,
-        sequences: protocolSequences.map((s) => {
+        sequences: sequences.map((s) => {
           const opts =
             s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined;
-          const fromApi = sequenceParamsFromOptions(opts);
-          // Options may have loaded after the sequence was added; unedited entries follow the API.
-          const edited = isSequenceParamsEdited(s);
-          const sourceTr = s.sourceTr !== "-" ? s.sourceTr : fromApi.tr;
-          const sourceTe = s.sourceTe !== "-" ? s.sourceTe : fromApi.te;
-          const sourceFa = s.sourceFa.length ? s.sourceFa : fromApi.fa;
+          const source = databaseOriginals(s);
+          const sourceTr = source.tr;
+          const sourceTe = source.te;
+          const sourceFa = source.fa;
           return {
             id: s.id,
             fileName: s.fileName ?? s.id,
             alias: s.alias,
             uploadedFileId: s.uploadedFileId,
-            tr: edited ? s.tr : sourceTr,
-            te: edited ? s.te : sourceTe,
-            fa: edited ? s.fa : sourceFa,
+            tr: s.tr === "-" ? sourceTr : s.tr,
+            te: s.te === "-" ? sourceTe : s.te,
+            fa: s.fa.length === 0 ? sourceFa : s.fa,
             sourceTr,
             sourceTe,
             sourceFa,
@@ -1810,8 +2039,13 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   /** Open Setup Preview; actual submit happens from the dialog confirm. */
   const openQueuePreview = useCallback(
     (aliasOverride?: string) => {
-      if (protocolSequences.length === 0) return;
-      try {
+    if (
+      protocolSequencesRef.current.length === 0 &&
+      protocolSequences.length === 0
+    ) {
+      return;
+    }
+    try {
         const protocolLabel =
           aliasOverride ??
           protocolOptions.find((o) => o.value === protocol)?.label?.trim() ??
@@ -1876,7 +2110,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   };
 
   const handleQueueClick = useCallback(() => {
-    if (protocolSequences.length === 0) return;
+    if (protocolSequencesRef.current.length === 0 && protocolSequences.length === 0) return;
     if (protocol.startsWith("saved-")) {
       openQueuePreview();
       return;
@@ -2112,14 +2346,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     const updated = { ...seq, alias: name };
     applyProtocolSequenceUpdate(updated);
     setEditingProtocolAliasId(null);
-    void persistSavedProtocol(protocolSequences.map((s) => (s.id === updated.id ? updated : s)));
+    void persistSavedProtocol(protocolSequencesRef.current);
   };
 
   //-- handler for Duplicating Sequence in Protocol ---
   const handleDuplicateSequenceInProtocol = (seq: SetupSequence) => {
     // build ids that already exist in protocol + customs (avoid collisions)
+    const current = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences;
     const takenIds = new Set([
-      ...protocolSequences.map((s) => s.id),
+      ...current.map((s) => s.id),
       ...customSequences.map((s) => s.id),
       ...storageSequences.map((s) => s.id),
     ]);
@@ -2130,7 +2367,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     while (takenIds.has(newId)) newId = `${baseId}${i++}`;
 
     const takenAliases = new Set([
-      ...protocolSequences.map((s) => s.alias),
+      ...current.map((s) => s.alias),
       ...customSequences.map((s) => s.alias),
     ]);
 
@@ -2139,15 +2376,16 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     let j = 2;
     while (takenAliases.has(newAlias)) newAlias = `${baseAlias}${j++}`;
 
+    const source = current.find((s) => s.id === seq.id) ?? seq;
     const duplicated = {
-      ...seq,
+      ...source,
       id: newId,
       alias: newAlias,
-      fileName: seq.fileName, // keep original file name; only alias gets _copy
+      fileName: source.fileName, // keep original file name; only alias gets _copy
     };
 
-    const idx = protocolSequences.findIndex((s) => s.id === seq.id);
-    const nextSequences = [...protocolSequences];
+    const idx = current.findIndex((s) => s.id === seq.id);
+    const nextSequences = [...current];
     if (idx === -1) nextSequences.push(duplicated);
     else nextSequences.splice(idx + 1, 0, duplicated);
 
@@ -2157,6 +2395,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     };
 
     setCustomSequences((prev) => [...prev, duplicated]);
+    protocolSequencesRef.current = nextSequences;
     setProtocolSequences(nextSequences);
     setGeometryBySequenceId(nextGeometry);
     handleSelectProtocolSequence(duplicated);
@@ -2676,7 +2915,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                               <Typography color="text.secondary">ms</Typography>
                             </>
                           ) : (
-                            <Typography>{selectedSequence.tr}</Typography>
+                            <Typography>
+                              {selectedSequence.tr === "-"
+                                ? "-"
+                                : selectedSequence.tr.replace(/ms$/i, " ms")}
+                            </Typography>
                           )}
                         </Box>
 
@@ -2701,7 +2944,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                               <Typography color="text.secondary">ms</Typography>
                             </>
                           ) : (
-                            <Typography>{selectedSequence.te}</Typography>
+                            <Typography>
+                              {selectedSequence.te === "-"
+                                ? "-"
+                                : selectedSequence.te.replace(/ms$/i, " ms")}
+                            </Typography>
                           )}
                         </Box>
 
@@ -2725,9 +2972,38 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                               <Typography color="text.secondary">°</Typography>
                             </>
                           ) : (
-                            <Typography>{selectedSequence.fa.join(' - ') || '-'}</Typography>
+                            <Typography>
+                              {selectedSequence.fa.length
+                                ? `${selectedSequence.fa.join(" - ")} °`
+                                : "-"}
+                            </Typography>
                           )}
                         </Box>
+
+                        <Typography>
+                          <strong>FoV:</strong>&nbsp;
+                          {formatSequenceFov(
+                            selectedSequence.uploadedFileId != null
+                              ? sequenceOptionsById[selectedSequence.uploadedFileId]
+                              : undefined,
+                          ) ?? "-"}
+                        </Typography>
+                        <Typography>
+                          <strong>Matrix:</strong>&nbsp;
+                          {formatSequenceMatrix(
+                            selectedSequence.uploadedFileId != null
+                              ? sequenceOptionsById[selectedSequence.uploadedFileId]
+                              : undefined,
+                          ) ?? "-"}
+                        </Typography>
+                        <Typography>
+                          <strong>Resolution:</strong>&nbsp;
+                          {formatSequenceResolution(
+                            selectedSequence.uploadedFileId != null
+                              ? sequenceOptionsById[selectedSequence.uploadedFileId]
+                              : undefined,
+                          ) ?? "-"}
+                        </Typography>
                       </Box>
                     </CardContent>
                   </Card>
@@ -3216,6 +3492,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         />
                       </Box>
                     </Box>
+                    {SHOW_PHASE_FREQUENCY_ENCODING && (
                     <Box
                       sx={{
                         display: "flex",
@@ -3399,6 +3676,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         </Box>
                       </Box>
                     </Box>
+                    )}
                     {isFovTranslationAngulationDesktop ? (
                     <Box
                       sx={{
