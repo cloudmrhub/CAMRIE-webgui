@@ -132,16 +132,14 @@ export function resolveOrthogonalEncodingDirections(
 export type SequenceGeometryJson = {
   isocenter_mm: [number, number, number] | null;
   /**
-   * Field of view in mm. Two values are legacy in-plane [frequency, phase].
-   * Three values are the database `FOV`: [frequency, phase, slice].
+   * In-plane field of view in mm [frequency, phase]. Slice coverage is `slice.num_slices` × `slice.thickness_mm`.
    */
   fov_mm: [number, number] | [number, number, number];
   /**
-   * Acquisition matrix. Two values are legacy [frequency pixels, phase pixels].
-   * Three values are the database `matrixSize`: [frequency pixels, phase pixels, slices].
+   * In-plane acquisition matrix [Nx, Ny]. The worker rejects any third element.
    */
   matrix: [number, number] | [number, number, number];
-  /** Database `resolution` in mm: [frequency, phase, slice thickness]. Present when the file options include it. */
+  /** Older exports. Not written: slice count and thickness live on `slice`. */
   resolution?: [number, number, number];
   slice: {
     num_slices: number;
@@ -236,15 +234,6 @@ export type SetupGeometryCaptureInput = {
   frequencyEncodingDirection: EncodingDirectionId;
   spinFactor: number;
   slicePadding: number;
-  /**
-   * Database `FOV`, `matrixSize`, and `resolution` (`FOV = matrixSize × resolution`).
-   * When set, these replace the form-derived in-plane size, matrix, and slice thickness.
-   */
-  acquisition?: {
-    fovMm: [number, number, number];
-    matrix: [number, number, number];
-    resolutionMm: [number, number, number];
-  };
 };
 
 function affine4ScaledFromBasis(
@@ -416,10 +405,10 @@ export function sequenceGeometryJsonToFormState(
 
   const nx = Math.max(1, Math.round(g.matrix[0]));
   const ny = Math.max(1, Math.round(g.matrix[1]));
-  const nz = g.matrix.length >= 3 ? Math.max(1, Math.round(g.matrix[2])) : g.slice.num_slices;
+  const nz = Math.max(1, Math.round(g.slice.num_slices));
   const resX = g.resolution?.[0] ?? (nx > 0 ? g.fov_mm[0] / nx : 1);
   const resY = g.resolution?.[1] ?? (ny > 0 ? g.fov_mm[1] / ny : 1);
-  const thicknessMm = g.resolution?.[2] ?? g.slice.thickness_mm;
+  const thicknessMm = g.slice.thickness_mm;
   const o = g.ui.orientation;
   const phaseIn = g.ui.phase_encoding_direction;
   const freqIn = g.ui.frequency_encoding_direction;
@@ -479,18 +468,16 @@ export function buildSequenceGeometryJson(input: SetupGeometryCaptureInput): Seq
   /** Slice group center in LPS mm for the affine; if no volume, origin-centered grid. */
   const centerMm: Vec3 = iso ?? [0, 0, 0];
 
-  const acq = input.acquisition;
-  const nx = acq ? acq.matrix[0] : Math.max(1, Math.round(input.fovPixelsX));
-  const ny = acq ? acq.matrix[1] : Math.max(1, Math.round(input.fovPixelsY));
-  const nz = acq ? acq.matrix[2] : Math.max(1, Math.round(input.sagittalNumSlices));
-  const fovX = acq ? acq.fovMm[0] : input.sequenceFovXMM;
-  const fovY = acq ? acq.fovMm[1] : input.sequenceFovYMM;
-  const dx = acq ? acq.resolutionMm[0] : fovX / nx;
-  const dy = acq ? acq.resolutionMm[1] : fovY / ny;
-  const thicknessMm = acq ? acq.resolutionMm[2] : input.sagittalSliceThicknessMm;
-  const gapMm = acq ? 0 : input.sagittalSliceGapMm;
-  // Slice spacing in mm. With database resolution, gap is 0 and spacing is the slice thickness.
-  const dz = acq ? acq.resolutionMm[2] : Math.max(0.01, thicknessMm) + Math.max(0, gapMm);
+  const nx = Math.max(1, Math.round(input.fovPixelsX));
+  const ny = Math.max(1, Math.round(input.fovPixelsY));
+  const nz = Math.max(1, Math.round(input.sagittalNumSlices));
+  const fovX = input.sequenceFovXMM;
+  const fovY = input.sequenceFovYMM;
+  const dx = fovX / nx;
+  const dy = fovY / ny;
+  const thicknessMm = input.sagittalSliceThicknessMm;
+  const gapMm = input.sagittalSliceGapMm;
+  const dz = Math.max(0.01, thicknessMm) + Math.max(0, gapMm);
 
   const row = basis.row;
   const col = basis.col;
@@ -511,9 +498,8 @@ export function buildSequenceGeometryJson(input: SetupGeometryCaptureInput): Seq
 
   return {
     isocenter_mm: iso,
-    fov_mm: acq ? acq.fovMm : [fovX, fovY],
-    matrix: acq ? acq.matrix : [nx, ny],
-    ...(acq ? { resolution: acq.resolutionMm } : {}),
+    fov_mm: [fovX, fovY],
+    matrix: [nx, ny],
     slice: {
       num_slices: nz,
       thickness_mm: thicknessMm,

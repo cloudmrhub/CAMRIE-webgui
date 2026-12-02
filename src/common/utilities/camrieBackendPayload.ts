@@ -43,7 +43,7 @@ export type CamrieBackendSequenceEntry = {
   /** Extra padding around the slice stack for simulation. */
   slice_padding: number;
   file: CamrieBackendFileReference;
-  /** True only when TR/TE/FA were changed in Setup; alias edits do not count. */
+  /** True only when TR/TE were changed in Setup; alias edits do not count. */
   edited: boolean;
   seq_edits: CamrieSeqEdits;
   /** Sequence `type` / `version` from the Data API file `options` (not shown on the Setup card). */
@@ -193,16 +193,7 @@ function sequenceEditsDiff(seq: CamriePayloadSequenceInput): CamrieSeqEdits {
   if (tr !== parseTimingMs(seq.sourceTr)) edits.TR = tr;
   const te = parseTimingMs(seq.te);
   if (te !== parseTimingMs(seq.sourceTe)) edits.TE = te;
-  const fa = parseFa(seq.fa);
-  if (JSON.stringify(fa) !== JSON.stringify(parseFa(seq.sourceFa))) edits.FA = fa;
   return edits;
-}
-
-function parseFa(v: unknown): number | number[] | null {
-  if (v == null || v === "") return null;
-  const nums = (Array.isArray(v) ? v : [v]).map(Number).filter(Number.isFinite);
-  if (nums.length === 0) return null;
-  return nums.length === 1 ? nums[0] : nums;
 }
 
 function optionScalar(v: unknown): string | number | null {

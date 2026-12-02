@@ -243,57 +243,48 @@ function formatOptionTriple(nums: OptionTriple | null, unit?: string): string | 
   return unit ? `${text} ${unit}` : text;
 }
 
-/** Display only. `options.FOV` is millimetres [frequency, phase, slice]. */
+/** Display only. `options.FOV` is millimetres [frequency, phase, slice coverage]. */
 function formatSequenceFov(options: SequenceFileOptions): string | null {
   return formatOptionTriple(optionTriple(options, "fov"), "mm");
 }
 
-/** Display only. `options.matrixSize` is [frequency pixels, phase pixels, slices]. */
+/** Display only. In-plane `matrixSize` pixels. The third value is slice thickness, not a pixel count. */
 function formatSequenceMatrix(options: SequenceFileOptions): string | null {
-  return formatOptionTriple(optionTriple(options, "matrixsize"));
+  const nums = optionTriple(options, "matrixsize");
+  if (!nums) return null;
+  return `${nums[0]} × ${nums[1]}`;
 }
 
-/** Display only. `options.resolution` is [frequency mm/px, phase mm/px, slice mm]. */
+/** Display only. In-plane `resolution` in mm/pixel. The third value is the slice count. */
 function formatSequenceResolution(options: SequenceFileOptions): string | null {
-  return formatOptionTriple(optionTriple(options, "resolution"), "mm");
+  const nums = optionTriple(options, "resolution");
+  if (!nums) return null;
+  return `${nums[0]} × ${nums[1]} mm`;
 }
 
 /**
- * Database supplies `FOV`, `matrixSize`, and `resolution`, with FOV = matrixSize × resolution.
- * The third resolution value is the slice thickness. Gap stays 0 so the stack depth is the slice FOV.
+ * Fill the encoding and slice inputs from sequence options.
+ * Phase (X) is the first number, frequency (Y) the second.
+ * `resolution[2]` is the slice count. `matrixSize[2]` is the slice thickness in mm.
+ * FoV is pixels × resolution, so it is not stored on its own. Gap stays 0.
  */
-function sequenceAcquisitionFromOptions(options: SequenceFileOptions): {
-  fovMm: OptionTriple;
-  matrix: OptionTriple;
-  resolutionMm: OptionTriple;
-} | null {
-  const fovMm = optionTriple(options, "fov");
-  const matrixRaw = optionTriple(options, "matrixsize");
-  const resolutionMm = optionTriple(options, "resolution");
-  if (!fovMm || !matrixRaw || !resolutionMm) return null;
-  const matrix = matrixRaw.map((n) => Math.round(n)) as OptionTriple;
-  if (fovMm.some((n) => n <= 0) || resolutionMm.some((n) => n <= 0) || matrix.some((n) => n < 1)) {
-    return null;
-  }
-  return { fovMm, matrix, resolutionMm };
-}
-
-function geometryWithAcquisition(
+function geometryFromSequenceOptions(
   form: SequenceGeometryFormState,
-  options: SequenceFileOptions,
+  options: SequenceFileOptions | undefined,
 ): SequenceGeometryFormState {
-  const acq = sequenceAcquisitionFromOptions(options);
-  if (!acq) return form;
-  const [px, py, slices] = acq.matrix;
-  const [resX, resY, sliceThicknessMm] = acq.resolutionMm;
+  const matrixRaw = optionTriple(options, "matrixsize");
+  const resolution = optionTriple(options, "resolution");
+  if (!matrixRaw || !resolution) return form;
+  const matrix = matrixRaw.map((n) => Math.round(n)) as OptionTriple;
+  if (resolution.some((n) => n <= 0) || matrix.some((n) => n < 1)) return form;
   const next: SequenceGeometryFormState = {
     ...form,
-    fovPixelsX: px,
-    fovPixelsY: py,
-    fovResXMM: resX,
-    fovResYMM: resY,
-    sagittalNumSlices: slices,
-    sagittalSliceThicknessMm: sliceThicknessMm,
+    fovPixelsX: matrix[0],
+    fovPixelsY: matrix[1],
+    fovResXMM: resolution[0],
+    fovResYMM: resolution[1],
+    sagittalNumSlices: Math.max(1, Math.round(resolution[2])),
+    sagittalSliceThicknessMm: matrix[2],
     sagittalSliceGapPct: 0,
   };
   if (
@@ -308,6 +299,21 @@ function geometryWithAcquisition(
     return form;
   }
   return next;
+}
+
+function sameEncodingAndSliceInputs(
+  a: SequenceGeometryFormState,
+  b: SequenceGeometryFormState,
+): boolean {
+  return (
+    a.fovPixelsX === b.fovPixelsX &&
+    a.fovPixelsY === b.fovPixelsY &&
+    a.fovResXMM === b.fovResXMM &&
+    a.fovResYMM === b.fovResYMM &&
+    a.sagittalNumSlices === b.sagittalNumSlices &&
+    a.sagittalSliceThicknessMm === b.sagittalSliceThicknessMm &&
+    a.sagittalSliceGapPct === b.sagittalSliceGapPct
+  );
 }
 
 function uploadedFileToSequence(
@@ -349,7 +355,7 @@ function indexOfPreferredMarieVolume(entries: [string, string][]): number {
 const FOV_GEOMETRY_SECTION_MARGIN_TOP = "1rem";
 
 /** Developer switch for the Phase Encoding and Frequency Encoding sections. */
-const SHOW_PHASE_FREQUENCY_ENCODING = false;
+const SHOW_PHASE_FREQUENCY_ENCODING = true;
 
 /** Matches `fovBoundingBoxMesh` rotation clamps (interactive drag + backend). */
 const FOV_ANGULATION_DEG_MIN = -89.5;
@@ -1074,8 +1080,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     alias: string;
     tr: string;
     te: string;
-    fa: string;
-  }>({ alias: "", tr: "", te: "", fa: "" });
+  }>({ alias: "", tr: "", te: "" });
 
   const msToDraft = (v: string) => {
     if (!v || v === "-") return "";
@@ -1087,11 +1092,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     alias: seq.alias ?? "",
     tr: msToDraft(seq.tr),
     te: msToDraft(seq.te),
-    fa: seq.fa.join(", "),
   });
-
-  const sameFa = (a: number[], b: number[]) =>
-    a.length === b.length && a.every((v, i) => v === b[i]);
 
   // Data API `options` win. The copy on the sequence is only used before that response arrives.
   const databaseOriginals = (seq: SetupSequence) => {
@@ -1108,10 +1109,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const isSequenceParamsEdited = (seq: SetupSequence) => {
     const source = databaseOriginals(seq);
-    return seq.tr !== source.tr || seq.te !== source.te || !sameFa(seq.fa, source.fa);
+    return seq.tr !== source.tr || seq.te !== source.te;
   };
 
-  // Protocol entries only, and only .mtrk (Pulseq .seq TR/TE/FA stay as stored).
+  // Protocol entries only, and only .mtrk (Pulseq .seq TR/TE stay as stored).
   const canEditSelectedSequence = () =>
     !!selectedSequence &&
     selectedFromProtocolList &&
@@ -1162,19 +1163,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     const te = parseDraftMs("TE", editSeqDraft.te);
     if (te == null) return null;
 
-    const faParts = editSeqDraft.fa.split(",").map((p) => p.trim()).filter(Boolean);
-    const fa = faParts.map(Number);
-    if (fa.some((n) => !Number.isFinite(n))) {
-      warn("FA must be one or more numbers separated by commas (e.g. 90, 180).");
-      return null;
-    }
-
     const updated: SetupSequence = {
       ...selectedSequence,
       alias: editSeqDraft.alias.trim() || selectedSequence.alias,
       tr,
       te,
-      fa,
     };
     applyProtocolSequenceUpdate(updated);
     setIsEditingSeq(false);
@@ -1241,8 +1234,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     const loaded: SetupSequence[] = [];
     const geom: Record<string, SequenceGeometryFormState> = {};
     const fmtMs = (v: number | null | undefined) => (v == null ? "-" : `${v}ms`);
-    const faList = (v: unknown) =>
-      (Array.isArray(v) ? v : v == null ? [] : [v]).map(Number).filter(Number.isFinite);
 
     for (const entry of json.sequences) {
       const base =
@@ -1263,19 +1254,16 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         alias: entry.alias || base.alias,
         tr: "TR" in e ? fmtMs(e.TR) : base.tr,
         te: "TE" in e ? fmtMs(e.TE) : base.te,
-        fa: "FA" in e ? faList(e.FA) : base.fa,
+        fa: base.fa,
       });
       const options =
         base.uploadedFileId != null ? sequenceOptionsById[base.uploadedFileId] : undefined;
       try {
-        geom[id] = geometryWithAcquisition(
-          entry.geometry
-            ? sequenceGeometryJsonToFormState(entry.geometry)
-            : { ...defaultGeometryFromVolume },
-          options,
-        );
+        geom[id] = entry.geometry
+          ? sequenceGeometryJsonToFormState(entry.geometry)
+          : geometryFromSequenceOptions({ ...defaultGeometryFromVolume }, options);
       } catch {
-        geom[id] = geometryWithAcquisition({ ...defaultGeometryFromVolume }, options);
+        geom[id] = geometryFromSequenceOptions({ ...defaultGeometryFromVolume }, options);
       }
     }
     return { loaded, geom, missing };
@@ -1330,7 +1318,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     sequences: SetupSequence[],
     geometrySource?: Record<string, SequenceGeometryFormState>,
   ): ProtocolFileJson => {
-    const toFaValue = (fa: number[]) => (fa.length === 0 ? null : fa);
     return {
       kind: "camrie-protocol",
       version: 1,
@@ -1343,7 +1330,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         const seq_edits: ProtocolFileJson["sequences"][number]["seq_edits"] = {};
         if (s.tr !== source.tr) seq_edits.TR = parseTimingMs(s.tr);
         if (s.te !== source.te) seq_edits.TE = parseTimingMs(s.te);
-        if (!sameFa(s.fa, source.fa)) seq_edits.FA = toFaValue(s.fa);
         return {
           fileId: s.uploadedFileId ?? "",
           filename: s.fileName,
@@ -1537,10 +1523,12 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     setGeometryBySequenceId((prev) => ({
       ...prev,
-      [seq.id]: geometryWithAcquisition(
-        prev[seq.id] ?? { ...defaultGeometryFromVolume },
-        seq.uploadedFileId != null ? sequenceOptionsById[seq.uploadedFileId] : undefined,
-      ),
+      [seq.id]:
+        prev[seq.id] ??
+        geometryFromSequenceOptions(
+          { ...defaultGeometryFromVolume },
+          seq.uploadedFileId != null ? sequenceOptionsById[seq.uploadedFileId] : undefined,
+        ),
     }));
 
     // default to unchecked (false)
@@ -1771,11 +1759,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       if (typeof seq.slicePadding === "number" && Number.isFinite(seq.slicePadding)) {
         form.slicePadding = seq.slicePadding;
       }
-      const fileId = sequences[index].uploadedFileId;
-      geom[id] = geometryWithAcquisition(
-        form,
-        fileId != null ? sequenceOptionsById[fileId] : undefined,
-      );
+      geom[id] = form;
     });
 
     setProtocol("");
@@ -1854,7 +1838,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       const next = { ...prev };
       for (const s of protocolSequences) {
         if (next[s.id] === undefined) {
-          next[s.id] = geometryWithAcquisition(
+          next[s.id] = geometryFromSequenceOptions(
             { ...defaultGeometryFromVolume },
             s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined,
           );
@@ -1865,40 +1849,28 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     });
   }, [protocolSequences, defaultGeometryFromVolume, sequenceOptionsById]);
 
-  // Options can arrive after geometry was seeded from the volume. Keep orientation and position.
-  const acquisitionSyncedRef = useRef<Record<string, string>>({});
+  // Options often arrive after the form was seeded with volume defaults. Replace those defaults once.
   useEffect(() => {
-    const synced = acquisitionSyncedRef.current;
-    const live = new Set(protocolSequences.map((s) => s.id));
-    for (const id of Object.keys(synced)) {
-      if (!live.has(id)) delete synced[id];
-    }
-    const pending: { id: string; options: SequenceFileOptions; sig: string }[] = [];
-    for (const s of protocolSequences) {
-      if (s.uploadedFileId == null) continue;
-      const options = sequenceOptionsById[s.uploadedFileId];
-      const acq = sequenceAcquisitionFromOptions(options);
-      if (!acq) continue;
-      const sig = `${acq.fovMm.join(",")}|${acq.matrix.join(",")}|${acq.resolutionMm.join(",")}`;
-      if (synced[s.id] === sig) continue;
-      pending.push({ id: s.id, options, sig });
-    }
-    if (pending.length === 0) return;
     setGeometryBySequenceId((prev) => {
       let changed = false;
       const next = { ...prev };
-      for (const item of pending) {
-        const cur = next[item.id];
+      const baseDefault = { ...DEFAULT_SEQUENCE_GEOMETRY_FORM };
+      for (const s of protocolSequences) {
+        const cur = next[s.id];
         if (!cur) continue;
-        const patched = geometryWithAcquisition(cur, item.options);
+        const stillDefault =
+          sameEncodingAndSliceInputs(cur, defaultGeometryFromVolume) ||
+          sameEncodingAndSliceInputs(cur, baseDefault);
+        if (!stillDefault) continue;
+        const options = s.uploadedFileId != null ? sequenceOptionsById[s.uploadedFileId] : undefined;
+        const patched = geometryFromSequenceOptions(cur, options);
         if (patched === cur) continue;
-        next[item.id] = patched;
+        next[s.id] = patched;
         changed = true;
       }
       return changed ? next : prev;
     });
-    for (const item of pending) synced[item.id] = item.sig;
-  }, [protocolSequences, sequenceOptionsById]);
+  }, [protocolSequences, sequenceOptionsById, defaultGeometryFromVolume]);
 
   const sequenceFovXMM = useMemo(
     () => Math.max(0, Math.round(activeForm.fovPixelsX) * activeForm.fovResXMM),
@@ -1956,16 +1928,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       }
       const form =
         (geometrySource ?? geometryBySequenceId)[sequenceId] ?? DEFAULT_SEQUENCE_GEOMETRY_FORM;
-      const seq = protocolSequencesRef.current.find((s) => s.id === sequenceId);
-      const options =
-        seq?.uploadedFileId != null ? sequenceOptionsById[seq.uploadedFileId] : undefined;
-      const acq = sequenceAcquisitionFromOptions(options);
-      return buildSequenceGeometryJson({
-        ...formStateToCaptureInput(form, isocenter, backendWorld, volumeFrame),
-        ...(acq ? { acquisition: acq } : {}),
-      });
+      return buildSequenceGeometryJson(
+        formStateToCaptureInput(form, isocenter, backendWorld, volumeFrame),
+      );
     },
-    [geometryBySequenceId, sequenceOptionsById],
+    [geometryBySequenceId],
   );
 
   const buildQueuePayload = useCallback(
@@ -2826,7 +2793,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             {!isEditingSeq ? (
                               <>
                                 {isSequenceParamsEdited(selectedSequence) && (
-                                  <Tooltip title="Reset TR, TE and FA to original">
+                                  <Tooltip title="Reset TR and TE to original">
                                     <IconButton
                                       aria-label="reset"
                                       disabled={savingProtocol}
@@ -2957,27 +2924,11 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           <Typography>
                             <strong>FA:</strong>
                           </Typography>
-
-                          {isEditingSeq ? (
-                            <>
-                              <TextField
-                                size="small"
-                                value={editSeqDraft.fa}
-                                placeholder="e.g. 90, 180"
-                                onChange={(e) =>
-                                  setEditSeqDraft((d) => ({ ...d, fa: e.target.value }))
-                                }
-                                sx={{ width: 140, mt: 1, mb: 1 }}
-                              />
-                              <Typography color="text.secondary">°</Typography>
-                            </>
-                          ) : (
-                            <Typography>
-                              {selectedSequence.fa.length
-                                ? `${selectedSequence.fa.join(" - ")} °`
-                                : "-"}
-                            </Typography>
-                          )}
+                          <Typography>
+                            {selectedSequence.fa.length
+                              ? `${selectedSequence.fa.join(" - ")} °`
+                              : "-"}
+                          </Typography>
                         </Box>
 
                         <Typography>
