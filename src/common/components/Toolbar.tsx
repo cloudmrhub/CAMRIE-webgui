@@ -254,31 +254,6 @@ export default function Toolbar(props: ToolbarProps) {
               </Select>
             </FormControl>
 
-            <FormControl
-              size="small"
-              sx={{
-                m: 2,
-                minWidth: 120,
-              }}
-            >
-              <InputLabel id="slice-type-label">Display Mode</InputLabel>
-              <Select
-                labelId="slice-type-label"
-                id="slice-type"
-                value={props.complexMode}
-                label="Display Mode"
-                onChange={(e) => props.setComplexMode(e.target.value)}
-              >
-                {props.complexOptions.map((value) => {
-                  return (
-                    <MenuItem value={value}>
-                      {value.charAt(0).toUpperCase() + value.slice(1)}
-                    </MenuItem>
-                  );
-                })}
-              </Select>
-            </FormControl>
-
             {/* ROI Layer - commented out to hide from UI */}
             {/* <FormControl
               size="small"

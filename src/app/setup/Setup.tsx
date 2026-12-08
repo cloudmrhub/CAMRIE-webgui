@@ -237,15 +237,11 @@ function optionTriple(options: SequenceFileOptions, ...keys: string[]): OptionTr
   return [nums[0], nums[1], nums[2]];
 }
 
-function formatOptionTriple(nums: OptionTriple | null, unit?: string): string | null {
-  if (!nums) return null;
-  const text = nums.join(" × ");
-  return unit ? `${text} ${unit}` : text;
-}
-
-/** Display only. `options.FOV` is millimetres [frequency, phase, slice coverage]. */
+/** Display only. First two `options.FOV` values (frequency, phase), in mm². */
 function formatSequenceFov(options: SequenceFileOptions): string | null {
-  return formatOptionTriple(optionTriple(options, "fov"), "mm");
+  const nums = optionTriple(options, "fov");
+  if (!nums) return null;
+  return `${nums[0]} × ${nums[1]}`;
 }
 
 /** Display only. In-plane `matrixSize` pixels. The third value is slice thickness, not a pixel count. */
@@ -255,11 +251,16 @@ function formatSequenceMatrix(options: SequenceFileOptions): string | null {
   return `${nums[0]} × ${nums[1]}`;
 }
 
-/** Display only. In-plane `resolution` in mm/pixel. The third value is the slice count. */
+/** Display only. First two `resolution` values, in mm². The third value is the slice count. */
 function formatSequenceResolution(options: SequenceFileOptions): string | null {
   const nums = optionTriple(options, "resolution");
   if (!nums) return null;
-  return `${nums[0]} × ${nums[1]} mm`;
+  return `${nums[0]} × ${nums[1]}`;
+}
+
+function formatMillimetresSquared(text: string | null): React.ReactNode {
+  if (text == null) return "-";
+  return <>{text} mm<sup>2</sup></>;
 }
 
 /**
@@ -354,8 +355,8 @@ function indexOfPreferredMarieVolume(entries: [string, string][]): number {
 /** Space between Field of View geometry sections via `margin-top` (intro sits flush above Orientation). */
 const FOV_GEOMETRY_SECTION_MARGIN_TOP = "1rem";
 
-/** Developer switch for the Phase Encoding and Frequency Encoding sections. */
-const SHOW_PHASE_FREQUENCY_ENCODING = true;
+/** When true, hide phase/frequency FoV, resolution, and pixel fields. Direction dropdowns stay visible. */
+const HIDE_PHASE_FREQUENCY_ENCODING = true;
 
 /** Matches `fovBoundingBoxMesh` rotation clamps (interactive drag + backend). */
 const FOV_ANGULATION_DEG_MIN = -89.5;
@@ -1112,19 +1113,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     return seq.tr !== source.tr || seq.te !== source.te;
   };
 
-  // Protocol entries only, and only .mtrk (Pulseq .seq TR/TE stay as stored).
-  const canEditSelectedSequence = () =>
-    !!selectedSequence &&
-    selectedFromProtocolList &&
-    selectedProtocolSeqId === selectedSequence.id &&
-    selectedSequence.type === "mtrk";
-
-  const startInlineEdit = () => {
-    if (!selectedSequence || !canEditSelectedSequence()) return;
-    setEditSeqDraft(draftFromSequence(selectedSequence));
-    setIsEditingSeq(true);
-  };
-
   const cancelInlineEdit = () => {
     if (selectedSequence) setEditSeqDraft(draftFromSequence(selectedSequence));
     setIsEditingSeq(false);
@@ -1145,7 +1133,13 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   };
 
   const saveInlineEdit = (): SetupSequence[] | null => {
-    if (!selectedSequence || !canEditSelectedSequence()) return null;
+    if (
+      !selectedSequence ||
+      !selectedFromProtocolList ||
+      selectedProtocolSeqId !== selectedSequence.id
+    ) {
+      return null;
+    }
 
     const parseDraftMs = (label: string, v: string): string | null => {
       const t = v.trim();
@@ -1158,10 +1152,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       return `${n}ms`;
     };
 
-    const tr = parseDraftMs("TR", editSeqDraft.tr);
-    if (tr == null) return null;
-    const te = parseDraftMs("TE", editSeqDraft.te);
-    if (te == null) return null;
+    let tr = selectedSequence.tr;
+    let te = selectedSequence.te;
+    // Pulseq .seq TR/TE stay as stored. Only .mtrk values are edited here.
+    if (selectedSequence.type === "mtrk") {
+      const parsedTr = parseDraftMs("TR", editSeqDraft.tr);
+      if (parsedTr == null) return null;
+      const parsedTe = parseDraftMs("TE", editSeqDraft.te);
+      if (parsedTe == null) return null;
+      tr = parsedTr;
+      te = parsedTe;
+    }
 
     const updated: SetupSequence = {
       ...selectedSequence,
@@ -1174,11 +1175,12 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     return protocolSequencesRef.current;
   };
 
-  const resetSequenceParams = (): SetupSequence[] | null => {
-    if (!selectedSequence || !canEditSelectedSequence()) return null;
-    const source = databaseOriginals(selectedSequence);
+  const resetSequenceParams = (seq?: SetupSequence): SetupSequence[] | null => {
+    const target = seq ?? selectedSequence;
+    if (!target || target.type !== "mtrk") return null;
+    const source = databaseOriginals(target);
     const updated: SetupSequence = {
-      ...selectedSequence,
+      ...target,
       tr: source.tr,
       te: source.te,
       fa: source.fa,
@@ -1187,6 +1189,9 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
       sourceFa: source.fa,
     };
     applyProtocolSequenceUpdate(updated);
+    if (isEditingSeq && selectedProtocolSeqId === target.id) {
+      setEditSeqDraft(draftFromSequence(updated));
+    }
     return protocolSequencesRef.current;
   };
 
@@ -1540,6 +1545,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     handleSelectProtocolSequence(seq);
   };
 
+  // New Protocol starts empty. The first sequence picked from the dropdown joins
+  // that list immediately. Nothing is written until Save.
+  useEffect(() => {
+    if (protocol !== "" || !selectedFromLibrary || !selectedSequence || isEditingSeq) return;
+    const current = protocolSequencesRef.current.length
+      ? protocolSequencesRef.current
+      : protocolSequences;
+    if (current.length > 0) return;
+    handleAddSequence();
+  }, [protocol, selectedFromLibrary, selectedSequence, isEditingSeq, protocolSequences]);
+
 
   // checkbox for sequence in protocol
   const [protocolChecked, setProtocolChecked] = useState<Record<string, boolean>>({});
@@ -1558,7 +1574,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     ).filter((seq) => seq.id !== id);
     protocolSequencesRef.current = next;
     setProtocolSequences(next);
-    setSelectedProtocolSeqId((cur) => (cur === id ? null : cur));
+    if (next.length === 0) {
+      setIsEditingSeq(false);
+      setSelectedSequence(null);
+      setSelectedProtocolSeqId(null);
+      setSelectedFromLibrary(false);
+      setSelectedFromProtocolList(false);
+    } else {
+      setSelectedProtocolSeqId((cur) => (cur === id ? null : cur));
+    }
 
     setGeometryBySequenceId((prev) => {
       const next = { ...prev };
@@ -1570,38 +1594,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     setProtocolChecked((prev) => {
       const nextChecked = { ...prev };
       delete nextChecked[id];
-      return nextChecked;
-    });
-    void persistSavedProtocol(next);
-  };
-
-  const handleDeleteCheckedSequences = () => {
-    const idsToDelete = Object.entries(protocolChecked)
-      .filter(([_, checked]) => checked)
-      .map(([id]) => id);
-
-    if (idsToDelete.length === 0) return;
-
-    const next = (protocolSequencesRef.current.length
-      ? protocolSequencesRef.current
-      : protocolSequences
-    ).filter((seq) => !idsToDelete.includes(seq.id));
-    protocolSequencesRef.current = next;
-    setProtocolSequences(next);
-    setSelectedProtocolSeqId((cur) =>
-      cur != null && idsToDelete.includes(cur) ? null : cur,
-    );
-
-    setGeometryBySequenceId((prev) => {
-      const next = { ...prev };
-      idsToDelete.forEach((id) => delete next[id]);
-      return next;
-    });
-
-    // Clean up checkbox state
-    setProtocolChecked((prev) => {
-      const nextChecked = { ...prev };
-      idsToDelete.forEach((id) => delete nextChecked[id]);
       return nextChecked;
     });
     void persistSavedProtocol(next);
@@ -1691,6 +1683,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const [selectedProtocolSeqId, setSelectedProtocolSeqId] = useState<string | null>(null);
 
   const handleSelectProtocolSequence = (seq: SetupSequence) => {
+    const keepEdit = isEditingSeq && selectedProtocolSeqId === seq.id;
     setSelectedSequence(seq);
     setSelectedProtocolSeqId(seq.id);
 
@@ -1699,9 +1692,17 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
     setSelectedFromProtocolList(true);
 
-    setIsEditingSeq(false);
+    if (!keepEdit) {
+      setIsEditingSeq(false);
+      setEditSeqDraft(draftFromSequence(seq));
+    }
+  };
 
+  const startProtocolRowEdit = (seq: SetupSequence) => {
+    if (seq.type !== "mtrk") return;
+    handleSelectProtocolSequence(seq);
     setEditSeqDraft(draftFromSequence(seq));
+    setIsEditingSeq(true);
   };
 
   const pendingRerun = useAppSelector((state) => state.setup.pendingRerun);
@@ -2291,31 +2292,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     ],
   );
 
-  const [editingProtocolAliasId, setEditingProtocolAliasId] = useState<string | null>(null);
-  const [protocolAliasDraft, setProtocolAliasDraft] = useState("");
-
-  const startEditProtocolSeqAlias = (seq: SetupSequence) => {
-    setEditingProtocolAliasId(seq.id);
-    setProtocolAliasDraft(seq.alias ?? "");
-  };
-
-  const cancelEditProtocolSeqAlias = () => {
-    setEditingProtocolAliasId(null);
-    setProtocolAliasDraft("");
-  };
-
-  const saveProtocolSeqAlias = (seq: SetupSequence) => {
-    const name = protocolAliasDraft.trim();
-    if (!name) {
-      warn("Please enter an alias.");
-      return;
-    }
-    const updated = { ...seq, alias: name };
-    applyProtocolSequenceUpdate(updated);
-    setEditingProtocolAliasId(null);
-    void persistSavedProtocol(protocolSequencesRef.current);
-  };
-
   //-- handler for Duplicating Sequence in Protocol ---
   const handleDuplicateSequenceInProtocol = (seq: SetupSequence) => {
     // build ids that already exist in protocol + customs (avoid collisions)
@@ -2788,31 +2764,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         }
                       }}
                       action={
-                        selectedSequence && canEditSelectedSequence() && (
+                        selectedFromProtocolList &&
+                        selectedProtocolSeqId === selectedSequence.id && (
                           <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-                            {!isEditingSeq ? (
-                              <>
-                                {isSequenceParamsEdited(selectedSequence) && (
-                                  <Tooltip title="Reset TR and TE to original">
-                                    <IconButton
-                                      aria-label="reset"
-                                      disabled={savingProtocol}
-                                      onClick={() => {
-                                        const next = resetSequenceParams();
-                                        if (next && isSavedProtocol) void persistSavedProtocol(next);
-                                      }}
-                                    >
-                                      <RestartAltIcon />
-                                    </IconButton>
-                                  </Tooltip>
-                                )}
-                                <Tooltip title="Edit in this protocol">
-                                  <IconButton aria-label="edit" onClick={startInlineEdit}>
-                                    <EditIcon />
-                                  </IconButton>
-                                </Tooltip>
-                              </>
-                            ) : (
+                            {isEditingSeq ? (
                               <>
                                 <Tooltip title="Save in this protocol">
                                   <IconButton
@@ -2826,13 +2781,28 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                                     <SaveIcon />
                                   </IconButton>
                                 </Tooltip>
-
                                 <Tooltip title="Cancel">
                                   <IconButton aria-label="cancel" onClick={cancelInlineEdit}>
                                     <CloseIcon />
                                   </IconButton>
                                 </Tooltip>
                               </>
+                            ) : (
+                              selectedSequence.type === "mtrk" &&
+                              isSequenceParamsEdited(selectedSequence) && (
+                                <Tooltip title="Reset TR and TE to original">
+                                  <IconButton
+                                    aria-label="reset"
+                                    disabled={savingProtocol}
+                                    onClick={() => {
+                                      const next = resetSequenceParams(selectedSequence);
+                                      if (next && isSavedProtocol) void persistSavedProtocol(next);
+                                    }}
+                                  >
+                                    <RestartAltIcon />
+                                  </IconButton>
+                                </Tooltip>
+                              )
                             )}
                           </Box>
                         )
@@ -2851,6 +2821,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <TextField
                               size="small"
                               value={editSeqDraft.alias}
+                              autoFocus
                               onChange={(e) =>
                                 setEditSeqDraft((d) => ({ ...d, alias: e.target.value }))
                               }
@@ -2867,7 +2838,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <strong>TR:</strong>
                           </Typography>
 
-                          {isEditingSeq ? (
+                          {isEditingSeq && selectedSequence.type === "mtrk" ? (
                             <>
                               <TextField
                                 type="number"
@@ -2896,7 +2867,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <strong>TE:</strong>
                           </Typography>
 
-                          {isEditingSeq ? (
+                          {isEditingSeq && selectedSequence.type === "mtrk" ? (
                             <>
                               <TextField
                                 type="number"
@@ -2933,11 +2904,13 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
                         <Typography>
                           <strong>FoV:</strong>&nbsp;
-                          {formatSequenceFov(
-                            selectedSequence.uploadedFileId != null
-                              ? sequenceOptionsById[selectedSequence.uploadedFileId]
-                              : undefined,
-                          ) ?? "-"}
+                          {formatMillimetresSquared(
+                            formatSequenceFov(
+                              selectedSequence.uploadedFileId != null
+                                ? sequenceOptionsById[selectedSequence.uploadedFileId]
+                                : undefined,
+                            ),
+                          )}
                         </Typography>
                         <Typography>
                           <strong>Matrix:</strong>&nbsp;
@@ -2949,11 +2922,13 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         </Typography>
                         <Typography>
                           <strong>Resolution:</strong>&nbsp;
-                          {formatSequenceResolution(
-                            selectedSequence.uploadedFileId != null
-                              ? sequenceOptionsById[selectedSequence.uploadedFileId]
-                              : undefined,
-                          ) ?? "-"}
+                          {formatMillimetresSquared(
+                            formatSequenceResolution(
+                              selectedSequence.uploadedFileId != null
+                                ? sequenceOptionsById[selectedSequence.uploadedFileId]
+                                : undefined,
+                            ),
+                          )}
                         </Typography>
                       </Box>
                     </CardContent>
@@ -3147,75 +3122,35 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                                 }}
                               /> */}
 
-                                {editingProtocolAliasId === seq.id ? (
-                                  <TextField
-                                    size="small"
-                                    value={protocolAliasDraft}
-                                    autoFocus
-                                    onClick={(e) => e.stopPropagation()}
-                                    onChange={(e) => setProtocolAliasDraft(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === "Enter") {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        saveProtocolSeqAlias(seq);
-                                      }
-                                      if (e.key === "Escape") {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        cancelEditProtocolSeqAlias();
-                                      }
-                                    }}
-                                    sx={{ flex: 1, minWidth: 0 }}
-                                  />
-                                ) : (
-                                  <Typography sx={{ flex: 1, minWidth: 0 }} noWrap>
-                                    {seq.alias}
+                                <Box sx={{ flex: 1, minWidth: 0 }}>
+                                  <Typography noWrap>
+                                    {seq.fileName || seq.alias}
                                   </Typography>
-                                )}
+                                  {seq.alias &&
+                                    seq.alias !== seq.fileName &&
+                                    seq.alias !== seq.fileName.replace(/\.(seq|mtrk)$/i, "") && (
+                                      <Typography noWrap variant="caption" color="text.secondary">
+                                        {seq.alias}
+                                      </Typography>
+                                    )}
+                                </Box>
 
-                                {editingProtocolAliasId === seq.id ? (
-                                  <>
-                                    <Tooltip title="Save alias">
-                                      <IconButton
-                                        size="small"
-                                        disabled={savingProtocol}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          saveProtocolSeqAlias(seq);
-                                        }}
-                                        sx={{ ml: 0.5 }}
-                                      >
-                                        <SaveIcon fontSize="small" />
-                                      </IconButton>
-                                    </Tooltip>
-                                    <Tooltip title="Cancel">
-                                      <IconButton
-                                        size="small"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          cancelEditProtocolSeqAlias();
-                                        }}
-                                      >
-                                        <CloseIcon fontSize="small" />
-                                      </IconButton>
-                                    </Tooltip>
-                                  </>
-                                ) : (
-                                  <Tooltip title="Edit alias">
+                                <Tooltip title={seq.type === "mtrk" ? "Edit" : "Pulseq sequences can't be edited"}>
+                                  <span>
                                     <IconButton
                                       size="small"
-                                      disabled={savingProtocol}
+                                      aria-label="edit sequence"
+                                      disabled={savingProtocol || seq.type !== "mtrk"}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        startEditProtocolSeqAlias(seq);
+                                        startProtocolRowEdit(seq);
                                       }}
                                       sx={{ ml: 0.5 }}
                                     >
                                       <EditIcon fontSize="small" />
                                     </IconButton>
-                                  </Tooltip>
-                                )}
+                                  </span>
+                                </Tooltip>
 
                                 <Tooltip title="Duplicate">
                                   <IconButton
@@ -3272,16 +3207,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                         >
                           <CmrButton
                             variant="contained"
-                            color="error"
-                            onClick={handleDeleteCheckedSequences}
-                            disabled={protocolSequences.length === 0}
-                            sx={{ flex: 1, width: "100%" }}
-                          >
-                            Delete
-                          </CmrButton>
-
-                          <CmrButton
-                            variant="contained"
                             onClick={handleSaveProtocolClick}
                             sx={{ flex: 1, width: "100%" }}
                             disabled={protocolSequences.length === 0}
@@ -3291,7 +3216,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           </CmrButton>
 
                           <CmrButton
-                            variant="contained"
+                            variant="outlined"
                             onClick={handleQueueClick}
                             sx={{ flex: 1, width: "100%", }}
                             disabled={protocolSequences.length === 0 || queueLoading}
@@ -3368,16 +3293,14 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             {protocolSequences.find((s) => s.id === viewerSequenceId)?.alias ?? "-"}
                           </strong>
                         </Typography>
-                        <Box sx={{ marginTop: 1 }}>
-                      <Typography variant="subtitle2" sx={{ mb: 0.75, fontWeight: 600 }}>
-                       Slice Orientation 
-                      </Typography>
-                      <Box sx={{ ...setupMobileFieldRowSx, gap: 1 }}>
-                        <FormControl size="small" sx={{ minWidth: { xs: 0, sm: 220 }, width: { xs: "100%", sm: "auto" }, maxWidth: "100%", flex: { xs: 1, sm: "0 0 auto" } }} disabled={protocolSequences.length === 0}>
-                          <InputLabel id="fov-orientation-label">Slice Orientation</InputLabel>
+                        <Box sx={{ ...setupMobileFieldRowSx, gap: 1, marginTop: 1, alignItems: { xs: "stretch", sm: "flex-start" } }}>
+                        <Box>
+                          <Typography id="fov-orientation-heading" variant="subtitle2" sx={{ mb: 0.75, fontWeight: 600 }}>
+                            Slice Orientation
+                          </Typography>
+                          <FormControl size="small" sx={encodingDirectionControlSx} disabled={protocolSequences.length === 0}>
                           <MuiSelect
-                            labelId="fov-orientation-label"
-                            label="Slice Orientation"
+                            labelId="fov-orientation-heading"
                             value={activeForm.orientation}
                             onChange={(e) => {
                               const next = e.target.value as FovPlaneOrientation;
@@ -3397,18 +3320,21 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <MenuItem value="coronal">Coronal</MenuItem>
                           </MuiSelect>
                         </FormControl>
-                      </Box>
-                    </Box>
-                    <Box sx={{ marginTop: FOV_GEOMETRY_SECTION_MARGIN_TOP }}>
-                      <Typography variant="subtitle2" sx={{ mb: 0.75, fontWeight: 600 }}>
-                        Spin Factor
-                      </Typography>
-                      <Box sx={{ ...setupMobileFieldRowSx }}>
+                        </Box>
+                        <Box>
+                          <Typography id="spin-factor-heading" variant="subtitle2" sx={{ mb: 0.75, fontWeight: 600 }}>
+                            Spin Factor
+                          </Typography>
                         <TextField
-                          label="Spin Factor"
                           type="text"
                           size="small"
                           disabled={protocolSequences.length === 0}
+                          inputProps={{
+                            "aria-labelledby": "spin-factor-heading",
+                            inputMode: "numeric",
+                            pattern: "[0-9]*",
+                            maxLength: 2,
+                          }}
                           value={spinFactorDraft !== null ? spinFactorDraft : String(activeForm.spinFactor)}
                           onFocus={() => setSpinFactorDraft(String(activeForm.spinFactor))}
                           onChange={(e) => {
@@ -3434,21 +3360,16 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             });
                             setSpinFactorDraft(null);
                           }}
-                          inputProps={{
-                            inputMode: "numeric",
-                            pattern: "[0-9]*",
-                            maxLength: 2,
-                          }}
-                          sx={{ minWidth: 220 }}
+                          sx={encodingDirectionControlSx}
                         />
-                      </Box>
+                        </Box>
                     </Box>
-                    {SHOW_PHASE_FREQUENCY_ENCODING && (
                     <Box
                       sx={{
                         display: "flex",
-                        flexDirection: "column",
-                        gap: "0.75rem",
+                        flexDirection: HIDE_PHASE_FREQUENCY_ENCODING ? { xs: "column", sm: "row" } : "column",
+                        alignItems: HIDE_PHASE_FREQUENCY_ENCODING ? { xs: "stretch", sm: "flex-start" } : undefined,
+                        gap: HIDE_PHASE_FREQUENCY_ENCODING ? 1 : "0.75rem",
                         marginTop: FOV_GEOMETRY_SECTION_MARGIN_TOP,
                       }}
                     >
@@ -3457,6 +3378,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           Phase Encoding
                         </Typography>
                         <Box sx={encodingFieldRowSx}>
+                          {!HIDE_PHASE_FREQUENCY_ENCODING && (
+                          <>
                           <TextField
                             label="FoV (mm)"
                             type="number"
@@ -3493,9 +3416,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             inputProps={{ step: "any" }}
                             sx={encodingTripletFieldSx}
                           />
+                          </>
+                          )}
                           <Box sx={encodingDirectionWrapSx}>
                             <FormControl size="small" sx={encodingDirectionControlSx} disabled={protocolSequences.length === 0}>
-                              <InputLabel id="fov-phase-encoding-direction-label" shrink>Direction</InputLabel>
+                              <InputLabel id="fov-phase-encoding-direction-label" shrink sx={{ pointerEvents: "auto" }}>
+                                <Tooltip title="Phase encoding axis">
+                                  <span>Direction</span>
+                                </Tooltip>
+                              </InputLabel>
                               <MuiSelect
                                 labelId="fov-phase-encoding-direction-label"
                                 label="Direction"
@@ -3523,19 +3452,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                                 ))}
                               </MuiSelect>
                             </FormControl>
-                            <Tooltip title="Phase encoding axis">
-                              <span>
-                                <IconButton
-                                  size="small"
-                                  aria-label="About phase encoding direction"
-                                  disabled={protocolSequences.length === 0}
-                                  tabIndex={protocolSequences.length === 0 ? -1 : 0}
-                                  sx={{ color: "text.secondary", mb: 0.25, flexShrink: 0 }}
-                                >
-                                  <InfoOutlinedIcon fontSize="small" />
-                                </IconButton>
-                              </span>
-                            </Tooltip>
                           </Box>
                         </Box>
                       </Box>
@@ -3544,6 +3460,8 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                           Frequency Encoding
                         </Typography>
                         <Box sx={encodingFieldRowSx}>
+                          {!HIDE_PHASE_FREQUENCY_ENCODING && (
+                          <>
                           <TextField
                             label="FoV (mm)"
                             type="number"
@@ -3580,9 +3498,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             inputProps={{ step: "any" }}
                             sx={encodingTripletFieldSx}
                           />
+                          </>
+                          )}
                           <Box sx={encodingDirectionWrapSx}>
                             <FormControl size="small" sx={encodingDirectionControlSx} disabled={protocolSequences.length === 0}>
-                              <InputLabel id="fov-frequency-encoding-direction-label" shrink>Direction</InputLabel>
+                              <InputLabel id="fov-frequency-encoding-direction-label" shrink sx={{ pointerEvents: "auto" }}>
+                                <Tooltip title="Frequency encoding axis">
+                                  <span>Direction</span>
+                                </Tooltip>
+                              </InputLabel>
                               <MuiSelect
                                 labelId="fov-frequency-encoding-direction-label"
                                 label="Direction"
@@ -3610,24 +3534,10 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                                 ))}
                               </MuiSelect>
                             </FormControl>
-                            <Tooltip title="Frequency encoding axis">
-                              <span>
-                                <IconButton
-                                  size="small"
-                                  aria-label="About frequency encoding direction"
-                                  disabled={protocolSequences.length === 0}
-                                  tabIndex={protocolSequences.length === 0 ? -1 : 0}
-                                  sx={{ color: "text.secondary", mb: 0.25, flexShrink: 0 }}
-                                >
-                                  <InfoOutlinedIcon fontSize="small" />
-                                </IconButton>
-                              </span>
-                            </Tooltip>
                           </Box>
                         </Box>
                       </Box>
                     </Box>
-                    )}
                     {isFovTranslationAngulationDesktop ? (
                     <Box
                       sx={{

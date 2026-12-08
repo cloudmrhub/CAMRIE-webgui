@@ -476,6 +476,8 @@ Niivue.prototype.drawColorbarCore=function(layer = 0,
         barHt = leftTopWidthHeight[3] - 2
     }
     this.gl.disable(this.gl.DEPTH_TEST)
+    // Slice fill leaves premultiplied blending; font quads need straight alpha.
+    this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE_MINUS_SRC_ALPHA)
     this.colorbarHeight = leftTopWidthHeight[3] + 1
     const barLTWH = [leftTopWidthHeight[0] + margin, leftTopWidthHeight[1], leftTopWidthHeight[2] - 2 * margin, barHt]
     const rimLTWH = [barLTWH[0] - 1, barLTWH[1] - 1, barLTWH[2] + 2, barLTWH[3] + 2]
@@ -1859,6 +1861,7 @@ Niivue.prototype.drawCrossLinesMM=function(sliceIndex, axCorSag, axiMM, corMM, s
         }
         if (!hasFibers) {
             gl.enable(gl.BLEND)
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
             gl.depthFunc(gl.ALWAYS)
             return
         }
@@ -1884,6 +1887,7 @@ Niivue.prototype.drawCrossLinesMM=function(sliceIndex, axCorSag, axiMM, corMM, s
             gl.bindVertexArray(this.unusedVAO)
         }
         gl.enable(gl.BLEND)
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
         gl.depthFunc(gl.ALWAYS)
         this.readyForSync = true
     }
