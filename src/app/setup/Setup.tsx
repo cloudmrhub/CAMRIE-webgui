@@ -477,9 +477,6 @@ const encodingDirectionSelectSx = {
     whiteSpace: "nowrap",
   },
 };
-/** Fits full “Slice thickness (mm)” label on small inputs. */
-const FOV_PARALLEL_RANGES_THICKNESS_FIELD_WIDTH_PX = 178;
-
 /** FoV (mm) = resolution (mm/pixel) × number of pixels - user may enter any two; the third is derived on blur. */
 type FovTripletBlurredField = "fovMm" | "res" | "pixels";
 
@@ -714,7 +711,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const [fovPixelsYDraft, setFovPixelsYDraft] = useState<string | null>(null);
   const [fovResYMMDraft, setFovResYMMDraft] = useState<string | null>(null);
   const [sagittalNumSlicesDraft, setSagittalNumSlicesDraft] = useState<string | null>(null);
-  const [sagittalThicknessDraft, setSagittalThicknessDraft] = useState<string | null>(null);
   const [sagittalGapDraft, setSagittalGapDraft] = useState<string | null>(null);
   const [sliceOffsetXMmDraft, setSliceOffsetXMmDraft] = useState<string | null>(null);
   const [sliceOffsetYMmDraft, setSliceOffsetYMmDraft] = useState<string | null>(null);
@@ -1822,7 +1818,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     setFovPixelsYDraft(null);
     setFovResYMMDraft(null);
     setSagittalNumSlicesDraft(null);
-    setSagittalThicknessDraft(null);
     setSagittalGapDraft(null);
     setSliceOffsetXMmDraft(null);
     setSliceOffsetYMmDraft(null);
@@ -4612,30 +4607,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             }}
                             inputProps={{ step: "any" }}
                             sx={{ width: FOV_PARALLEL_RANGES_FIELD_WIDTH_PX }}
-                          />
-                          <TextField
-                            label="Slice thickness (mm)"
-                            type="number"
-                            size="small"
-                            disabled={protocolSequences.length === 0}
-                            value={
-                              sagittalThicknessDraft !== null
-                                ? sagittalThicknessDraft
-                                : activeForm.sagittalSliceThicknessMm
-                            }
-                            onFocus={() => setSagittalThicknessDraft(String(activeForm.sagittalSliceThicknessMm))}
-                            onChange={(e) => setSagittalThicknessDraft(e.target.value)}
-                            onBlur={() => {
-                              patchActiveSequenceGeometry({
-                                sagittalSliceThicknessMm: commitFovResMm(
-                                  sagittalThicknessDraft ?? "",
-                                  activeForm.sagittalSliceThicknessMm,
-                                ),
-                              });
-                              setSagittalThicknessDraft(null);
-                            }}
-                            inputProps={{ step: "any" }}
-                            sx={{ width: FOV_PARALLEL_RANGES_THICKNESS_FIELD_WIDTH_PX }}
                           />
                           <TextField
                             label="Slice gap (%)"
