@@ -95,9 +95,10 @@ function formatB0FromInputs(inputs: Record<string, unknown>): string {
   const raw = inputs.b0 ?? inputs.B0;
   if (raw === undefined || raw === null) return "-";
   const n = Number(raw);
-  if (Number.isFinite(n)) return `${n}T`;
+  if (Number.isFinite(n)) return `${n} T`;
   const s = String(raw).trim();
-  return /t$/i.test(s) ? s : s;
+  if (/t$/i.test(s)) return /\sT$/i.test(s) ? s : s.replace(/t$/i, " T");
+  return s;
 }
 
 /** `freq` is treated as Hz when magnitude is large (e.g. 127e6); otherwise assumed already MHz. */
@@ -285,6 +286,47 @@ function entryPathForExt(e: MarieZipVolumeEntry): string {
   if (path) return path;
   const url = e.link || "";
   return url.split(/[?#]/)[0];
+}
+
+function tissueMapKind(raw: string): "rho" | "t1" | "t2" | null {
+  const stem = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()!
+    .replace(/\.nii(\.gz)?$/i, "")
+    .replace(/[^a-z0-9]+/g, "");
+  if (!stem || stem === "t2star" || stem === "t2s") return null;
+  if (stem === "rho" || stem === "rhoh" || stem === "protondensity") return "rho";
+  if (stem === "t1") return "t1";
+  if (stem === "t2") return "t2";
+  return null;
+}
+
+/** True when info.json entries or volume names include rho, T1, and T2. */
+export function marieZipResolvesTissueMaps(
+  info: Record<string, unknown> | null | undefined,
+  volumeNames: string[] = [],
+): boolean {
+  const found = new Set<"rho" | "t1" | "t2">();
+  const consider = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const kind = tissueMapKind(value);
+    if (kind) found.add(kind);
+  };
+  for (const name of volumeNames) consider(name);
+  const data = info?.data;
+  if (Array.isArray(data)) {
+    for (const entry of data) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      consider(row.name);
+      consider(row.description);
+      consider(row.filename);
+    }
+  }
+  return found.has("rho") && found.has("t1") && found.has("t2");
 }
 
 /** Niivue loads only remote NIfTI URLs; skip meshes, JSON, folders, and preview images. */

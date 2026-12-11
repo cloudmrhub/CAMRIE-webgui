@@ -1,7 +1,6 @@
 import React from "react";
 import {
   Box,
-  Divider,
   List,
   ListItem,
   ListItemIcon,
@@ -17,20 +16,27 @@ import {
 } from "../../common/utilities/sequenceGeometry";
 import type { FovPlaneOrientation } from "../../common/utilities/fovBoundingBoxMesh";
 
+type CamrieSimulation = {
+  b0?: number;
+  n_threads?: number;
+  parallel_slices?: number;
+  use_gpu?: boolean;
+  apply_hamming?: boolean;
+  isochromat_method?: string[] | string;
+};
+
 type CamrieOptionsBlob = {
   sequences?: Array<{
     alias?: string;
-    spin_factor?: number;
-    slice_padding?: number;
     file?: { options?: { filename?: string } };
     geometry?: SequenceGeometryJson;
   }>;
   bodymodel?: { options?: { filename?: string } };
-  marie_inputs?: Record<string, unknown>;
+  simulation?: CamrieSimulation;
+  /** Older jobs. Used only when `simulation` is absent. */
+  marie_inputs?: { b0?: number };
   output?: {
     matlab?: boolean;
-    SNR?: boolean;
-    RSSreconstruction?: boolean;
   };
 };
 
@@ -72,7 +78,7 @@ function directionLabel(
 
 /**
  * `loadResult` stores UNZIP `headers.options` on `activeJob.setup.task`.
- * CAMRIE result zips put sequences/bodymodel/marie_inputs at that level;
+ * CAMRIE result zips put sequences/bodymodel/simulation at that level;
  * submitted jobs may nest them under `task.options`. Normalize both.
  */
 function getCamrieOptions(task: any): CamrieOptionsBlob | null {
@@ -100,8 +106,8 @@ const label = (text: string) => (
   </Box>
 );
 
-const Item = ({ children }: { children: React.ReactNode }) => (
-  <ListItem sx={{ py: 0.25, px: 0 }}>
+const Item = ({ children, nested = false }: { children: React.ReactNode; nested?: boolean }) => (
+  <ListItem sx={{ py: 0.25, px: 0, pl: nested ? 4 : 0 }}>
     <ListItemIcon sx={{ minWidth: 28 }}>
       <ArrowRightIcon sx={{ color: ACCENT }} />
     </ListItemIcon>
@@ -132,7 +138,8 @@ export const SetupInspection = () => {
   const options = getCamrieOptions(task);
   const output = getOutputSettings(task, options);
   const sequences = options?.sequences ?? [];
-  const marie = options?.marie_inputs ?? {};
+  const simulation = options?.simulation;
+  const b0 = simulation?.b0 ?? options?.marie_inputs?.b0;
   const bodymodelFilename = options?.bodymodel?.options?.filename;
   const jobAlias =
     activeJob?.alias ||
@@ -159,25 +166,28 @@ export const SetupInspection = () => {
         <Item>
           {label("Job Alias:")} {formatValue(jobAlias)}
         </Item>
-        {output && (
-          <>
-            <Item>
-              {label("MATLAB Output:")} {formatValue(output.matlab)}
-            </Item>
-            <Item>
-              {label("SNR Output:")} {formatValue(output.SNR)}
-            </Item>
-            <Item>
-              {label("RSS Reconstruction:")}{" "}
-              {formatValue(output.RSSreconstruction)}
-            </Item>
-          </>
+        {output?.matlab != null && (
+          <Item>
+            {label("MATLAB Output:")} {formatValue(output.matlab)}
+          </Item>
         )}
 
         <SectionTitle>Body Model</SectionTitle>
         <Item>
           {label("Body Model File:")} {formatValue(bodymodelFilename)}
         </Item>
+
+        {(simulation || b0 != null) && (
+          <>
+            <SectionTitle>Simulation</SectionTitle>
+            <Item>
+              <Box component="span" sx={{ color: ACCENT, fontWeight: 600 }}>
+                B<sub>0</sub>:
+              </Box>{" "}
+              {b0 == null ? "—" : <>{formatValue(b0)} T</>}
+            </Item>
+          </>
+        )}
 
         <SectionTitle>
           Pulse Sequences ({sequences.length})
@@ -192,7 +202,6 @@ export const SetupInspection = () => {
           const matrix = geometry?.matrix;
           const fovMm = geometry?.fov_mm;
           const slice = geometry?.slice;
-          const spinFactor = seq.spin_factor ?? ui?.spin_factor;
           const offset = ui?.slice_offset_mm ?? ui?.prescription_offset_mm;
           const zRot = ui?.angulation_z_deg ?? ui?.angulation_slice_deg;
           const resX =
@@ -206,62 +215,85 @@ export const SetupInspection = () => {
 
           return (
             <Box key={`${seq.alias ?? "seq"}-${index}`} sx={{ mb: 1 }}>
-              {index > 0 && <Divider sx={{ my: 1 }} />}
               <Item>
                 {label(`Sequence ${index + 1}:`)}{" "}
                 {formatValue(seq.alias || `Sequence ${index + 1}`)}
               </Item>
-              <Item>
+              <Item nested>
                 {label("Sequence File:")}{" "}
                 {formatValue(seq.file?.options?.filename)}
               </Item>
-              <Item>
-                {label("Spin Factor:")} {formatValue(spinFactor)}
+              {ui && (
+                <>
+                  <Item nested>
+                    {label("Slice Orientation:")}{" "}
+                    {orientation ? capitalize(orientation) : "—"}
+                  </Item>
+                  <Item nested>
+                    {label("Phase Encoding Direction:")}{" "}
+                    {directionLabel(orientation, ui.phase_encoding_direction)}
+                  </Item>
+                  <Item nested>
+                    {label("Frequency Encoding Direction:")}{" "}
+                    {directionLabel(orientation, ui.frequency_encoding_direction)}
+                  </Item>
+                </>
+              )}
+              <Item nested>
+                {label("FoV:")}{" "}
+                {fovMm?.[0] != null && fovMm?.[1] != null ? (
+                  <>
+                    {fovMm[0]} × {fovMm[1]} mm<sup>2</sup>
+                  </>
+                ) : (
+                  "—"
+                )}
               </Item>
-              <Item>
-                {label("Slice Orientation:")}{" "}
-                {orientation ? capitalize(orientation) : "—"}
+              <Item nested>
+                {label("Matrix:")}{" "}
+                {matrix?.[0] != null && matrix?.[1] != null
+                  ? `${matrix[0]} × ${matrix[1]}`
+                  : "—"}
               </Item>
-              <Item>
-                {label("Phase Encoding Direction:")}{" "}
-                {directionLabel(orientation, ui?.phase_encoding_direction)}
+              <Item nested>
+                {label("Resolution:")}{" "}
+                {resX != null && resY != null ? (
+                  <>
+                    {resX} × {resY} mm<sup>2</sup>
+                  </>
+                ) : (
+                  "—"
+                )}
               </Item>
-              <Item>
-                {label("Frequency Encoding Direction:")}{" "}
-                {directionLabel(orientation, ui?.frequency_encoding_direction)}
-              </Item>
-              <Item>
-                {label("Phase FoV (mm) / Resolution (mm) / Pixels:")}{" "}
-                {formatValue(fovMm?.[1])} / {formatValue(resY)} /{" "}
-                {formatValue(matrix?.[1])}
-              </Item>
-              <Item>
-                {label("Frequency FoV (mm) / Resolution (mm) / Pixels:")}{" "}
-                {formatValue(fovMm?.[0])} / {formatValue(resX)} /{" "}
-                {formatValue(matrix?.[0])}
-              </Item>
-              <Item>
+              <Item nested>
                 {label("Number of Slices:")} {formatValue(slice?.num_slices)}
               </Item>
-              <Item>
-                {label("Slice Thickness (mm):")}{" "}
-                {formatValue(slice?.thickness_mm)}
+              <Item nested>
+                {label("Slice Thickness:")}{" "}
+                {slice?.thickness_mm == null ? "—" : <>{formatValue(slice.thickness_mm)} mm</>}
               </Item>
-              <Item>
-                {label("Slice Gap (mm):")} {formatValue(slice?.gap_mm)}
+              <Item nested>
+                {label("Slice Gap:")}{" "}
+                {slice?.gap_mm == null ? "—" : <>{formatValue(slice.gap_mm)} mm</>}
               </Item>
-              <Item>
-                {label("Translation Offset X / Y / Z (mm):")}{" "}
-                {formatValue(offset)}
-              </Item>
-              <Item>
-                {label("Angulation LR / AP / Z (deg):")}{" "}
-                {formatValue(ui?.angulation_lr_deg)} /{" "}
-                {formatValue(ui?.angulation_ap_deg)} / {formatValue(zRot)}
-              </Item>
-              <Item>
-                {label("Isocenter (mm):")} {formatValue(geometry?.isocenter_mm)}
-              </Item>
+              {ui && (
+                <>
+                  <Item nested>
+                    {label("Translation Offset X / Y / Z (mm):")}{" "}
+                    {formatValue(offset)}
+                  </Item>
+                  <Item nested>
+                    {label("Angulation LR / AP / Z (deg):")}{" "}
+                    {formatValue(ui.angulation_lr_deg)} /{" "}
+                    {formatValue(ui.angulation_ap_deg)} / {formatValue(zRot)}
+                  </Item>
+                </>
+              )}
+              {geometry?.isocenter_mm != null && (
+                <Item nested>
+                  {label("Isocenter (mm):")} {formatValue(geometry.isocenter_mm)}
+                </Item>
+              )}
             </Box>
           );
         })}

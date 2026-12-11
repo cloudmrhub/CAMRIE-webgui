@@ -5,6 +5,7 @@ import {
 } from "../../features/setup/setupSlice";
 import type { AppDispatch } from "../../features/store";
 import { fetchJobJsonDocuments } from "./fetchJobLogs";
+import { omitLegacySamplingKeys } from "../../common/utilities/sequenceGeometry";
 
 function asObject(raw: unknown): any {
   if (raw == null) return undefined;
@@ -72,9 +73,7 @@ function settingsFromOptions(
       return {
         fileName,
         alias: typeof seq?.alias === "string" && seq.alias.trim() ? seq.alias : fileName,
-        geometry: seq?.geometry,
-        spinFactor: typeof seq?.spin_factor === "number" ? seq.spin_factor : undefined,
-        slicePadding: typeof seq?.slice_padding === "number" ? seq.slice_padding : undefined,
+        geometry: geometryWithoutLegacySampling(seq?.geometry),
         tr: typeof trRaw === "number" && Number.isFinite(trRaw) ? trRaw : undefined,
         te: typeof teRaw === "number" && Number.isFinite(teRaw) ? teRaw : undefined,
         fa: fa.length ? fa : undefined,

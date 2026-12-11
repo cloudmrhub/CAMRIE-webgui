@@ -122,23 +122,20 @@ export function resolveOrthogonalEncodingDirections(
  *
  * - **`fov_mm`**, **`matrix`**, **`slice`**: copied from Setup form state (user-facing millimetres and counts).
  *   They are **not** taken from Niivue mesh half-extents (the on-screen box may be clamped to the volume).
- * - **`isocenter_mm`** and **`affine`**: physical millimetres in **LPS** (SimpleITK / CAMRIE-app
- *   `compute_auto_isocenter`). Viewer positions from Niivue are mapped per-volume via
+ * - **`affine`**: physical millimetres in **LPS**. Viewer positions from Niivue are mapped per-volume via
  *   {@link BackendWorldFrame.axisSigns} (identity when Niivue already matches SITK; `[-1,-1,1]` when
- *   Niivue is RAS relative to LPS). See `bodyModelIsocenter.ts`.
- * - **`affine`** maps integer voxel indices to world position in mm; backends should treat it as authoritative
- *   for orientation and spacing; **`ui`** is round-trip metadata for the Setup screen.
+ *   Niivue is RAS relative to LPS). The slice-group center is the affine translation. `isocenter_mm` is null.
+ * - **`ui`** is round-trip metadata for the Setup screen.
  */
 export type SequenceGeometryJson = {
-  isocenter_mm: [number, number, number] | null;
+  /** Null when `affine` is sent. The adapter does not apply this point separately. */
+  isocenter_mm: null;
   /**
    * In-plane field of view in mm [frequency, phase]. Slice coverage is `slice.num_slices` × `slice.thickness_mm`.
    */
-  fov_mm: [number, number] | [number, number, number];
-  /**
-   * In-plane acquisition matrix [Nx, Ny]. The worker rejects any third element.
-   */
-  matrix: [number, number] | [number, number, number];
+  fov_mm: [number, number];
+  /** In-plane acquisition matrix [Nx, Ny]. */
+  matrix: [number, number];
   /** Older exports. Not written: slice count and thickness live on `slice`. */
   resolution?: [number, number, number];
   slice: {
@@ -154,8 +151,8 @@ export type SequenceGeometryJson = {
    * (matches FoV overlay center), not voxel (0,0,0).
    */
   affine: Affine4x4;
-  /** Setup UI metadata; not authoritative vs `affine` - use for UI / round-trip. */
-  ui: {
+  /** Setup UI metadata; not sent on the job. Kept for protocol round-trip. */
+  ui?: {
     orientation: FovPlaneOrientation;
     angulation_lr_deg: number;
     angulation_ap_deg: number;
@@ -174,10 +171,6 @@ export type SequenceGeometryJson = {
     phase_encoding_direction?: EncodingDirectionId;
     /** In-plane anatomical direction for frequency-encoded axis (readout). */
     frequency_encoding_direction?: EncodingDirectionId;
-    /** Spin factor for simulation (integer 1–10; optional for older saves). */
-    spin_factor?: number;
-    /** Extra padding around the slice stack for simulation (optional for older saves). */
-    slice_padding?: number;
   };
 };
 
@@ -232,8 +225,6 @@ export type SetupGeometryCaptureInput = {
   volumeFrame?: VolumeImageBasisMm | null;
   phaseEncodingDirection: EncodingDirectionId;
   frequencyEncodingDirection: EncodingDirectionId;
-  spinFactor: number;
-  slicePadding: number;
 };
 
 function affine4ScaledFromBasis(
@@ -268,10 +259,6 @@ function vec3Scale(v: number[], s: number): [number, number, number] {
 /** Editable FoV / slice fields stored per protocol sequence id (Setup UI state). */
 export type SequenceGeometryFormState = {
   orientation: FovPlaneOrientation;
-  /** Spin factor for simulation (integer 1–10). */
-  spinFactor: number;
-  /** Extra padding around the slice stack for simulation. */
-  slicePadding: number;
   angulationLRdeg: number;
   angulationAPdeg: number;
   /** Z rotation about slice normal after LR/AP world tilts (deg). */
@@ -296,18 +283,8 @@ export type SequenceGeometryFormState = {
   frequencyEncodingDirection: EncodingDirectionId | null;
 };
 
-export const DEFAULT_SLICE_PADDING = 2;
-
-/** Clamp slice padding to a non-negative finite value. */
-export function clampSlicePadding(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_SLICE_PADDING;
-  return Math.max(0, value);
-}
-
 export const DEFAULT_SEQUENCE_GEOMETRY_FORM: SequenceGeometryFormState = {
   orientation: "axial",
-  spinFactor: 1,
-  slicePadding: DEFAULT_SLICE_PADDING,
   angulationLRdeg: 0,
   angulationAPdeg: 0,
   angulationZDeg: 0,
@@ -324,12 +301,6 @@ export const DEFAULT_SEQUENCE_GEOMETRY_FORM: SequenceGeometryFormState = {
   phaseEncodingDirection: null,
   frequencyEncodingDirection: null,
 };
-
-/** Clamp spin factor to integer range [1, 10]. */
-export function clampSpinFactor(value: number): number {
-  if (!Number.isFinite(value)) return 1;
-  return Math.max(1, Math.min(10, Math.round(value)));
-}
 
 export function formStateToCaptureInput(
   form: SequenceGeometryFormState,
@@ -361,8 +332,6 @@ export function formStateToCaptureInput(
     volumeFrame: volumeFrame ?? null,
     phaseEncodingDirection: form.phaseEncodingDirection ?? "left",
     frequencyEncodingDirection: form.frequencyEncodingDirection ?? "anterior",
-    spinFactor: clampSpinFactor(form.spinFactor),
-    slicePadding: DEFAULT_SLICE_PADDING,
   };
 }
 
@@ -376,6 +345,28 @@ function isLegacySequenceGeometry(g: unknown): g is LegacySequenceGeometryJson {
   );
 }
 
+/**
+ * Drop `spin_factor` and `slice_padding` from a sequence or its `geometry.ui`.
+ * The v2 adapter rejects the job when either key is present, including when the value is null.
+ */
+export function omitLegacySamplingKeys<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  const copy = { ...(value as object) } as T & {
+    spin_factor?: unknown;
+    slice_padding?: unknown;
+    ui?: Record<string, unknown>;
+  };
+  delete copy.spin_factor;
+  delete copy.slice_padding;
+  if (copy.ui && typeof copy.ui === "object") {
+    const ui = { ...copy.ui };
+    delete ui.spin_factor;
+    delete ui.slice_padding;
+    copy.ui = ui;
+  }
+  return copy;
+}
+
 /** Restore Setup form state from saved geometry (canonical or legacy). */
 export function sequenceGeometryJsonToFormState(
   g: SequenceGeometryJson | LegacySequenceGeometryJson,
@@ -383,8 +374,6 @@ export function sequenceGeometryJsonToFormState(
   if (isLegacySequenceGeometry(g)) {
     return {
       orientation: g.orientation,
-      spinFactor: 1,
-      slicePadding: DEFAULT_SLICE_PADDING,
       angulationLRdeg: g.angulation_lr_deg,
       angulationAPdeg: g.angulation_ap_deg,
       angulationZDeg: 0,
@@ -409,20 +398,19 @@ export function sequenceGeometryJsonToFormState(
   const resX = g.resolution?.[0] ?? (nx > 0 ? g.fov_mm[0] / nx : 1);
   const resY = g.resolution?.[1] ?? (ny > 0 ? g.fov_mm[1] / ny : 1);
   const thicknessMm = g.slice.thickness_mm;
-  const o = g.ui.orientation;
-  const phaseIn = g.ui.phase_encoding_direction;
-  const freqIn = g.ui.frequency_encoding_direction;
+  const ui = g.ui;
+  const o = ui?.orientation ?? "axial";
+  const phaseIn = ui?.phase_encoding_direction;
+  const freqIn = ui?.frequency_encoding_direction;
   const off =
-    g.ui.slice_offset_mm ??
-    g.ui.prescription_offset_mm ??
+    ui?.slice_offset_mm ??
+    ui?.prescription_offset_mm ??
     ([0, 0, 0] as [number, number, number]);
   return {
     orientation: o,
-    spinFactor: clampSpinFactor(g.ui.spin_factor ?? 1),
-    slicePadding: DEFAULT_SLICE_PADDING,
-    angulationLRdeg: g.ui.angulation_lr_deg,
-    angulationAPdeg: g.ui.angulation_ap_deg,
-    angulationZDeg: g.ui.angulation_z_deg ?? g.ui.angulation_slice_deg ?? 0,
+    angulationLRdeg: ui?.angulation_lr_deg ?? 0,
+    angulationAPdeg: ui?.angulation_ap_deg ?? 0,
+    angulationZDeg: ui?.angulation_z_deg ?? ui?.angulation_slice_deg ?? 0,
     fovPixelsX: nx,
     fovPixelsY: ny,
     fovResXMM: resX,
@@ -468,16 +456,18 @@ export function buildSequenceGeometryJson(input: SetupGeometryCaptureInput): Seq
   /** Slice group center in LPS mm for the affine; if no volume, origin-centered grid. */
   const centerMm: Vec3 = iso ?? [0, 0, 0];
 
-  const nx = Math.max(1, Math.round(input.fovPixelsX));
-  const ny = Math.max(1, Math.round(input.fovPixelsY));
-  const nz = Math.max(1, Math.round(input.sagittalNumSlices));
-  const fovX = input.sequenceFovXMM;
-  const fovY = input.sequenceFovYMM;
+  const nx = Math.max(1, Math.round(Number.isFinite(input.fovPixelsX) ? input.fovPixelsX : 1));
+  const ny = Math.max(1, Math.round(Number.isFinite(input.fovPixelsY) ? input.fovPixelsY : 1));
+  const nz = Math.max(1, Math.round(Number.isFinite(input.sagittalNumSlices) ? input.sagittalNumSlices : 1));
+  const fovX = Number.isFinite(input.sequenceFovXMM) ? input.sequenceFovXMM : 0;
+  const fovY = Number.isFinite(input.sequenceFovYMM) ? input.sequenceFovYMM : 0;
   const dx = fovX / nx;
   const dy = fovY / ny;
-  const thicknessMm = input.sagittalSliceThicknessMm;
-  const gapMm = input.sagittalSliceGapMm;
-  const dz = Math.max(0.01, thicknessMm) + Math.max(0, gapMm);
+  const thicknessMm = Number.isFinite(input.sagittalSliceThicknessMm)
+    ? Math.max(0.01, input.sagittalSliceThicknessMm)
+    : 0.01;
+  const gapMm = Number.isFinite(input.sagittalSliceGapMm) ? Math.max(0, input.sagittalSliceGapMm) : 0;
+  const dz = thicknessMm + gapMm;
 
   const row = basis.row;
   const col = basis.col;
@@ -497,7 +487,7 @@ export function buildSequenceGeometryJson(input: SetupGeometryCaptureInput): Seq
   const affine = affine4ScaledFromBasis(row, col, slice, dx, dy, dz, t);
 
   return {
-    isocenter_mm: iso,
+    isocenter_mm: null,
     fov_mm: [fovX, fovY],
     matrix: [nx, ny],
     slice: {
@@ -514,8 +504,6 @@ export function buildSequenceGeometryJson(input: SetupGeometryCaptureInput): Seq
       slice_offset_mm: [input.sliceOffsetXMM, input.sliceOffsetYMM, input.sliceOffsetZMM],
       phase_encoding_direction: input.phaseEncodingDirection,
       frequency_encoding_direction: input.frequencyEncodingDirection,
-      spin_factor: clampSpinFactor(input.spinFactor),
-      slice_padding: DEFAULT_SLICE_PADDING,
     },
   };
 }

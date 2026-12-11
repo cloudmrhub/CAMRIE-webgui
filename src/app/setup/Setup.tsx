@@ -35,11 +35,11 @@ import {
   buildSequenceGeometryJson,
   areEncodingDirectionsOnSameAnatomicalAxis,
   clampEncodingDirectionToOrientation,
-  clampSpinFactor,
   DEFAULT_SEQUENCE_GEOMETRY_FORM,
   ENCODING_DIRECTION_OPTIONS,
   formStateToCaptureInput,
   resolveOrthogonalEncodingDirections,
+  omitLegacySamplingKeys,
   sequenceGeometryJsonToFormState,
   type EncodingDirectionId,
   type SequenceGeometryFormState,
@@ -110,7 +110,7 @@ import { submitJobs } from "cloudmr-ux/core/features/setup/setupActionCreation";
 import { downloadStringAsFile } from "cloudmr-ux/core/common/utilities/DownloadFromText";
 import { uploadHandlerFactory } from "cloudmr-ux/core/common/utilities/SystemUtilities";
 import Select from "react-select";
-import { fetchMarieZipManifest } from "../../common/utilities/marieZipManifest";
+import { fetchMarieZipManifest, marieZipResolvesTissueMaps } from "../../common/utilities/marieZipManifest";
 import { convertGmshEntries } from "../../common/utilities/gmshToVtk";
 import { preprocessMarieModelZip } from "../../common/utilities/preprocessMarieModelZip";
 import { niivueSafeVolumeName } from "../../common/utilities/niivueVolumeUrl";
@@ -226,34 +226,37 @@ function sequenceParamsFromOptions(
   };
 }
 
-type OptionTriple = [number, number, number];
-
-/** First value is frequency, second is phase, third is slice. */
-function optionTriple(options: SequenceFileOptions, ...keys: string[]): OptionTriple | null {
+/** In-plane pair. Extra entries are ignored. */
+function optionPair(options: SequenceFileOptions, ...keys: string[]): [number, number] | null {
   const raw = pickSequenceOption(options, ...keys);
-  if (!Array.isArray(raw) || raw.length < 3) return null;
-  const nums = raw.slice(0, 3).map(Number);
+  if (!Array.isArray(raw) || raw.length < 2) return null;
+  const nums = raw.slice(0, 2).map(Number);
   if (nums.some((n) => !Number.isFinite(n))) return null;
-  return [nums[0], nums[1], nums[2]];
+  return [nums[0], nums[1]];
 }
 
-/** Display only. First two `options.FOV` values (frequency, phase), in mm². */
+function optionNumber(options: SequenceFileOptions, ...keys: string[]): number | null {
+  const n = Number(pickSequenceOption(options, ...keys));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Display only. In-plane `options.FOV` (frequency, phase), in mm². */
 function formatSequenceFov(options: SequenceFileOptions): string | null {
-  const nums = optionTriple(options, "fov");
+  const nums = optionPair(options, "fov");
   if (!nums) return null;
   return `${nums[0]} × ${nums[1]}`;
 }
 
-/** Display only. In-plane `matrixSize` pixels. The third value is slice thickness, not a pixel count. */
+/** Display only. In-plane `matrixSize` pixels. */
 function formatSequenceMatrix(options: SequenceFileOptions): string | null {
-  const nums = optionTriple(options, "matrixsize");
+  const nums = optionPair(options, "matrixsize");
   if (!nums) return null;
   return `${nums[0]} × ${nums[1]}`;
 }
 
-/** Display only. First two `resolution` values, in mm². The third value is the slice count. */
+/** Display only. In-plane `resolution` values, in mm². */
 function formatSequenceResolution(options: SequenceFileOptions): string | null {
-  const nums = optionTriple(options, "resolution");
+  const nums = optionPair(options, "resolution");
   if (!nums) return null;
   return `${nums[0]} × ${nums[1]}`;
 }
@@ -265,27 +268,30 @@ function formatMillimetresSquared(text: string | null): React.ReactNode {
 
 /**
  * Fill the encoding and slice inputs from sequence options.
- * Phase (X) is the first number, frequency (Y) the second.
- * `resolution[2]` is the slice count. `matrixSize[2]` is the slice thickness in mm.
- * FoV is pixels × resolution, so it is not stored on its own. Gap stays 0.
+ * `matrixSize` and `resolution` are in-plane pairs. FoV mm is pixels × resolution.
+ * Slice count and thickness are `numSlices` and `sliceThickness`. Gap stays 0.
  */
 function geometryFromSequenceOptions(
   form: SequenceGeometryFormState,
   options: SequenceFileOptions | undefined,
 ): SequenceGeometryFormState {
-  const matrixRaw = optionTriple(options, "matrixsize");
-  const resolution = optionTriple(options, "resolution");
-  if (!matrixRaw || !resolution) return form;
-  const matrix = matrixRaw.map((n) => Math.round(n)) as OptionTriple;
-  if (resolution.some((n) => n <= 0) || matrix.some((n) => n < 1)) return form;
+  const matrixRaw = optionPair(options, "matrixsize");
+  const resolution = optionPair(options, "resolution");
+  const thicknessMm = optionNumber(options, "slicethickness", "slice_thickness");
+  const numSlices = optionNumber(options, "numslices", "num_slices");
+  if (!matrixRaw || !resolution || thicknessMm == null || numSlices == null) return form;
+  const matrix: [number, number] = [Math.round(matrixRaw[0]), Math.round(matrixRaw[1])];
+  if (resolution.some((n) => n <= 0) || matrix.some((n) => n < 1) || thicknessMm <= 0 || numSlices < 1) {
+    return form;
+  }
   const next: SequenceGeometryFormState = {
     ...form,
     fovPixelsX: matrix[0],
     fovPixelsY: matrix[1],
     fovResXMM: resolution[0],
     fovResYMM: resolution[1],
-    sagittalNumSlices: Math.max(1, Math.round(resolution[2])),
-    sagittalSliceThicknessMm: matrix[2],
+    sagittalNumSlices: Math.max(1, Math.round(numSlices)),
+    sagittalSliceThicknessMm: thicknessMm,
     sagittalSliceGapPct: 0,
   };
   if (
@@ -718,7 +724,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
   const [fovAngulationLRdraft, setFovAngulationLRdraft] = useState<string | null>(null);
   const [fovAngulationAPdraft, setFovAngulationAPdraft] = useState<string | null>(null);
   const [fovAngulationZDraft, setFovAngulationZDraft] = useState<string | null>(null);
-  const [spinFactorDraft, setSpinFactorDraft] = useState<string | null>(null);
 
   const commitFovResMm = (raw: string, fallback: number) => {
     const t = raw.trim();
@@ -1337,7 +1342,7 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
           location: loc,
           alias: s.alias,
           seq_edits,
-          geometry: captureSequenceGeometryForId(s.id, geometrySource),
+          geometry: omitLegacySamplingKeys(captureSequenceGeometryForId(s.id, geometrySource)),
         };
       }),
     };
@@ -1750,12 +1755,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
           form = { ...DEFAULT_SEQUENCE_GEOMETRY_FORM };
         }
       }
-      if (typeof seq.spinFactor === "number") {
-        form.spinFactor = clampSpinFactor(seq.spinFactor);
-      }
-      if (typeof seq.slicePadding === "number" && Number.isFinite(seq.slicePadding)) {
-        form.slicePadding = seq.slicePadding;
-      }
       geom[id] = form;
     });
 
@@ -1825,7 +1824,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     setFovAngulationLRdraft(null);
     setFovAngulationAPdraft(null);
     setFovAngulationZDraft(null);
-    setSpinFactorDraft(null);
   }, [viewerSequenceId]);
 
   useEffect(() => {
@@ -2008,6 +2006,18 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
     ) {
       return;
     }
+    if (
+      selectedModelZipFile &&
+      !marieZipResolvesTissueMaps(
+        selectedMarieInfo,
+        Object.keys(selectedModel?.volumeMapFromZip ?? {}),
+      )
+    ) {
+      warn(
+        "This body model ZIP does not include rho, T1, and T2 maps. Pick a ZIP that has those maps.",
+      );
+      return;
+    }
     try {
         const protocolLabel =
           aliasOverride ??
@@ -2022,7 +2032,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         setWarningOpen(true);
       }
     },
-    [protocolSequences.length, protocolOptions, protocol, buildQueuePayload],
+    [
+      protocolSequences.length,
+      protocolOptions,
+      protocol,
+      buildQueuePayload,
+      selectedModelZipFile,
+      selectedMarieInfo,
+      selectedModel,
+    ],
   );
 
   const confirmSaveProtocol = async () => {
@@ -2096,6 +2114,18 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
 
   const handleConfirmQueueJob = useCallback(
     async (alias: string) => {
+      if (
+        selectedModelZipFile &&
+        !marieZipResolvesTissueMaps(
+          selectedMarieInfo,
+          Object.keys(selectedModel?.volumeMapFromZip ?? {}),
+        )
+      ) {
+        warn(
+          "This body model ZIP does not include rho, T1, and T2 maps. Pick a ZIP that has those maps.",
+        );
+        return;
+      }
       setQueueLoading(true);
       try {
         const payload = buildQueuePayload(alias);
@@ -2146,7 +2176,15 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
         setQueueLoading(false);
       }
     },
-    [buildQueuePayload, dispatch, cuUnits, cuSelected],
+    [
+      buildQueuePayload,
+      dispatch,
+      cuUnits,
+      cuSelected,
+      selectedModelZipFile,
+      selectedMarieInfo,
+      selectedModel,
+    ],
   );
 
   const patchActiveSequenceGeometry = useCallback(
@@ -3315,48 +3353,6 @@ const Setup = ({ visible = true }: { visible?: boolean }) => {
                             <MenuItem value="coronal">Coronal</MenuItem>
                           </MuiSelect>
                         </FormControl>
-                        </Box>
-                        <Box>
-                          <Typography id="spin-factor-heading" variant="subtitle2" sx={{ mb: 0.75, fontWeight: 600 }}>
-                            Spin Factor
-                          </Typography>
-                        <TextField
-                          type="text"
-                          size="small"
-                          disabled={protocolSequences.length === 0}
-                          inputProps={{
-                            "aria-labelledby": "spin-factor-heading",
-                            inputMode: "numeric",
-                            pattern: "[0-9]*",
-                            maxLength: 2,
-                          }}
-                          value={spinFactorDraft !== null ? spinFactorDraft : String(activeForm.spinFactor)}
-                          onFocus={() => setSpinFactorDraft(String(activeForm.spinFactor))}
-                          onChange={(e) => {
-                            const digits = e.target.value.replace(/\D/g, "");
-                            if (digits === "") {
-                              setSpinFactorDraft("");
-                              return;
-                            }
-                            const n = parseInt(digits, 10);
-                            if (!Number.isFinite(n)) return;
-                            // Allow typing toward a valid 1–10 value (e.g. clear then "10").
-                            if (n > 10) {
-                              setSpinFactorDraft("10");
-                              return;
-                            }
-                            setSpinFactorDraft(String(n));
-                          }}
-                          onBlur={() => {
-                            const raw = spinFactorDraft ?? String(activeForm.spinFactor);
-                            const n = parseInt(raw, 10);
-                            patchActiveSequenceGeometry({
-                              spinFactor: clampSpinFactor(Number.isFinite(n) ? n : activeForm.spinFactor),
-                            });
-                            setSpinFactorDraft(null);
-                          }}
-                          sx={encodingDirectionControlSx}
-                        />
                         </Box>
                     </Box>
                     <Box

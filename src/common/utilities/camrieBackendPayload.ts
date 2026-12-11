@@ -1,6 +1,10 @@
 ﻿import type { UploadedFile } from "cloudmr-ux/core/features/data/dataSlice";
-import { buildMarieInputsFromInfo, type MarieBackendInputs } from "./marieZipManifest";
-import { clampSpinFactor, DEFAULT_SLICE_PADDING, type SequenceGeometryJson } from "./sequenceGeometry";
+import { buildMarieInputsFromInfo } from "./marieZipManifest";
+import {
+  omitLegacySamplingKeys,
+  type Affine4x4,
+  type SequenceGeometryJson,
+} from "./sequenceGeometry";
 
 /** Top-level job payload shape (see `public/examplePayload.json`). */
 export type CamrieBackendPayload = {
@@ -12,8 +16,6 @@ export type CamrieBackendPayload = {
 
 export type CamrieOutputSettings = {
   matlab: boolean;
-  SNR: boolean;
-  RSSreconstruction: boolean;
 };
 
 export type CamrieBackendFileReference = {
@@ -22,15 +24,29 @@ export type CamrieBackendFileReference = {
   options: {
     type: string;
     filename: string;
-    options: Record<string, unknown>;
     bucket: string;
     key: string;
   };
 };
 
-/** Only values changed in Setup; originals are in `file.options.options`. Empty when `edited` is false. */
+/** Slice block on each sequence. Names match the v2 example, including gap. */
+export type CamrieJobSlice = {
+  num_slices: number;
+  thickness_mm: number;
+  gap_mm: number;
+};
+
+/** Geometry sent on the job. Slice count, thickness, and gap live only here. */
+export type CamrieJobGeometry = {
+  affine: Affine4x4;
+  isocenter_mm: null;
+  matrix: [number, number];
+  fov_mm: [number, number];
+  slice: CamrieJobSlice;
+};
+
+/** Only values changed in Setup. Sent only for an edited `.mtrk`. */
 export type CamrieSeqEdits = {
-  frequency_oversampling?: number | null;
   TR?: number | null;
   TE?: number | null;
   FA?: number | number[] | null;
@@ -38,18 +54,23 @@ export type CamrieSeqEdits = {
 
 export type CamrieBackendSequenceEntry = {
   alias: string;
-  /** Spin factor for this sequence (integer 1–10). */
-  spin_factor: number;
-  /** Extra padding around the slice stack for simulation. */
-  slice_padding: number;
   file: CamrieBackendFileReference;
-  /** True only when TR/TE were changed in Setup; alias edits do not count. */
-  edited: boolean;
-  seq_edits: CamrieSeqEdits;
-  /** Sequence `type` / `version` from the Data API file `options` (not shown on the Setup card). */
-  type: string | number | null;
-  version: string | number | null;
-  geometry: SequenceGeometryJson;
+  /** Present only when TR/TE were changed on an `.mtrk`. */
+  edited?: boolean;
+  seq_edits?: CamrieSeqEdits;
+  type?: string | number | null;
+  version?: string | number | null;
+  geometry: CamrieJobGeometry;
+};
+
+/** v2 simulation settings from the guide example. Method stays `["regular"]`. */
+export type CamrieSimulationSettings = {
+  b0: number;
+  n_threads: number;
+  parallel_slices: number;
+  use_gpu: boolean;
+  apply_hamming: boolean;
+  isochromat_method: ["regular"];
 };
 
 export type CamrieBackendTask = {
@@ -63,7 +84,7 @@ export type CamrieBackendTask = {
   options: {
     sequences: CamrieBackendSequenceEntry[];
     bodymodel: CamrieBackendFileReference;
-    marie_inputs: MarieBackendInputs;
+    simulation: CamrieSimulationSettings;
   };
 };
 
@@ -81,7 +102,6 @@ export const PREVIEW_SEQUENCE_FILE_REFS: Record<string, CamrieBackendFileReferen
     options: {
       type: "s3",
       filename: "PD-Weighted_Spin_Echo.mtrk",
-      options: {},
       bucket: PREVIEW_BUCKET,
       key: `${PREVIEW_USER_PREFIX}/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d_PD-Weighted_Spin_Echo.mtrk`,
     },
@@ -92,7 +112,6 @@ export const PREVIEW_SEQUENCE_FILE_REFS: Record<string, CamrieBackendFileReferen
     options: {
       type: "s3",
       filename: "T1-Weighted_Spin_Echo.seq",
-      options: {},
       bucket: PREVIEW_BUCKET,
       key: `${PREVIEW_USER_PREFIX}/b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e_T1-Weighted_Spin_Echo.seq`,
     },
@@ -103,7 +122,6 @@ export const PREVIEW_SEQUENCE_FILE_REFS: Record<string, CamrieBackendFileReferen
     options: {
       type: "s3",
       filename: "T1-Weighted_Spoiled_GRE.seq",
-      options: {},
       bucket: PREVIEW_BUCKET,
       key: `${PREVIEW_USER_PREFIX}/c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f_T1-Weighted_Spoiled_GRE.seq`,
     },
@@ -116,32 +134,12 @@ export const PREVIEW_BODYMODEL_FILE_REF: CamrieBackendFileReference = {
   options: {
     type: "s3",
     filename: "MARIE_1_inp_Duke_HeadOverlap.zip",
-    options: {},
     bucket: PREVIEW_BUCKET,
     key: "CAMRIE/data/MARIE_1_inp_Duke_HeadOverlap.zip",
   },
 };
 
-export const PREVIEW_MARIE_INPUTS: MarieBackendInputs = {
-  b0: 3,
-  nucleus: "1H",
-  freq: 1.2773243555399999e8,
-  basis_vie: "PWC",
-  basis_sie: "RWG",
-  basis_wie: "Triangle",
-  phantom: "Duke_2mm",
-  Number_of_tissues: 21,
-  resolution: [0.002, 0.002, 0.002],
-  coil: "Head_Overlap/OverlapCoil_2_stacks.msh",
-  wire: "",
-  shield: "",
-  basis_support: "",
-  basis_file: "",
-  Number_of_Rx_channels: 16,
-  Number_of_Tx_channels: 0,
-  co_simulation: "YES",
-  EM_Simulator: "MARIE_3.0_WSVIE_version",
-};
+const PREVIEW_SIMULATION_B0 = 3;
 
 export const PREVIEW_PIPELINE_ID = "b6078683-8d7f-3b5c-aeb1-cd9698ad571d";
 
@@ -213,7 +211,7 @@ export type BuildCamrieBackendPayloadInput = {
   output?: Partial<CamrieOutputSettings>;
   sequences: CamriePayloadSequenceInput[];
   geometryBySequenceId: Record<string, SequenceGeometryJson>;
-  /** When true, use hardcoded example file refs for sequences/bodymodel/marie_inputs if uploads are missing. */
+  /** When true, use hardcoded example file refs for sequences/bodymodel if uploads are missing. */
   previewMode?: boolean;
   bodymodelFile?: UploadedFile | null;
   marieInfo?: Record<string, unknown> | null;
@@ -223,8 +221,6 @@ export type BuildCamrieBackendPayloadInput = {
 
 const DEFAULT_OUTPUT: CamrieOutputSettings = {
   matlab: true,
-  SNR: false,
-  RSSreconstruction: true,
 };
 
 /** Parse CloudMR `UploadedFile.location` JSON into bucket + key (same shape as MROptimum `UFtoFR`). */
@@ -263,7 +259,6 @@ export function uploadedFileToBackendFileRef(file: UploadedFile): CamrieBackendF
     options: {
       type: storageType,
       filename: file.fileName,
-      options: {},
       bucket: s3.bucket,
       key: s3.key,
     },
@@ -301,23 +296,28 @@ function placeholderSequenceFileRef(fileName: string): CamrieBackendFileReferenc
     options: {
       type: "s3",
       filename: fileName,
-      options: {},
       bucket: PREVIEW_BUCKET,
       key: `${PREVIEW_USER_PREFIX}/${id}_${fileName}`,
     },
   };
 }
 
-function withFileOptions(
-  ref: CamrieBackendFileReference,
-  fileOptions: Record<string, unknown> | null | undefined,
-): CamrieBackendFileReference {
-  const original =
-    fileOptions && typeof fileOptions === "object" ? { ...fileOptions } : {};
-  if (!("frequency_oversampling" in original)) {
-    original.frequency_oversampling = null;
-  }
-  return { ...ref, options: { ...ref.options, options: original } };
+function geometryForJob(geometry: SequenceGeometryJson): CamrieJobGeometry {
+  const slice = geometry.slice;
+  const numSlices = Math.round(Number(slice?.num_slices));
+  const thicknessMm = Number(slice?.thickness_mm);
+  const gapMm = Number(slice?.gap_mm);
+  return {
+    affine: geometry.affine,
+    isocenter_mm: null,
+    matrix: [geometry.matrix[0], geometry.matrix[1]],
+    fov_mm: [geometry.fov_mm[0], geometry.fov_mm[1]],
+    slice: {
+      num_slices: Number.isFinite(numSlices) ? Math.max(1, numSlices) : 1,
+      thickness_mm: Number.isFinite(thicknessMm) ? thicknessMm : 0,
+      gap_mm: Number.isFinite(gapMm) ? gapMm : 0,
+    },
+  };
 }
 
 function resolveSequenceFileRef(
@@ -382,20 +382,21 @@ export function buildCamrieBackendPayload(
     const fileName = seq.fileName ?? seq.id;
     const alias = seq.alias?.trim() || fileName.replace(/\.[^.]+$/, "").replace(/_/g, " ");
     const seqEdits = sequenceEditsDiff(seq);
-    sequenceEntries.push({
+    const sequenceType = optionScalar(seq.type);
+    const mtrkEdited =
+      Object.keys(seqEdits).length > 0 && String(sequenceType).toLowerCase() === "mtrk";
+    const entry: CamrieBackendSequenceEntry = {
       alias,
-      spin_factor: clampSpinFactor(geometry.ui.spin_factor ?? 1),
-      slice_padding: DEFAULT_SLICE_PADDING,
-      file: withFileOptions(
-        resolveSequenceFileRef(fileName, seq.uploadedFileId, dataFiles, previewMode),
-        seq.fileOptions,
-      ),
-      edited: Object.keys(seqEdits).length > 0,
-      seq_edits: seqEdits,
-      type: optionScalar(seq.type),
-      version: optionScalar(seq.version),
-      geometry,
-    });
+      file: resolveSequenceFileRef(fileName, seq.uploadedFileId, dataFiles, previewMode),
+      geometry: geometryForJob(omitLegacySamplingKeys(geometry)),
+    };
+    if (mtrkEdited) {
+      entry.edited = true;
+      entry.seq_edits = seqEdits;
+      entry.type = sequenceType;
+      entry.version = optionScalar(seq.version);
+    }
+    sequenceEntries.push(entry);
   }
 
   let bodymodel: CamrieBackendFileReference;
@@ -407,20 +408,27 @@ export function buildCamrieBackendPayload(
     throw new Error("Select a MARIE model (.zip) from storage before exporting backend JSON.");
   }
 
-  let marie_inputs: MarieBackendInputs;
+  let b0: number;
   if (marieInfo && Object.keys(marieInfo).length > 0) {
-    marie_inputs = buildMarieInputsFromInfo(marieInfo);
+    b0 = buildMarieInputsFromInfo(marieInfo).b0;
   } else if (previewMode) {
-    marie_inputs = PREVIEW_MARIE_INPUTS;
+    b0 = PREVIEW_SIMULATION_B0;
   } else {
     throw new Error(
       "MARIE model info.json is missing. Re-select the model zip so /unzip returns info metadata.",
     );
   }
+  const simulation: CamrieSimulationSettings = {
+    b0,
+    n_threads: 4,
+    parallel_slices: 1,
+    use_gpu: false,
+    apply_hamming: true,
+    isochromat_method: ["regular"],
+  };
 
   const output: CamrieOutputSettings = {
-    ...DEFAULT_OUTPUT,
-    ...input.output,
+    matlab: input.output?.matlab ?? DEFAULT_OUTPUT.matlab,
   };
 
   const resolvedPipeline =
@@ -441,7 +449,7 @@ export function buildCamrieBackendPayload(
       options: {
         sequences: sequenceEntries,
         bodymodel,
-        marie_inputs,
+        simulation,
       },
     },
   };

@@ -11,8 +11,6 @@ export type CamrieRerunSequence = {
   fileName: string;
   alias: string;
   geometry?: unknown;
-  spinFactor?: number;
-  slicePadding?: number;
   tr?: number | null;
   te?: number | null;
   fa?: number[];
